@@ -54,7 +54,7 @@ PACK_PRICES  = {"basic": 150, "premium": 400, "elite": 1000}
 SELL_VALUES  = {"common": 50, "rare": 85, "epic": 230, "legend": 500}
 PACK_ODDS_TEXT = {
     "basic":   "60% Common | 35% Rare | 5% Epic | 0% Legend",
-    "premium": "15% Common | 45% Rare | 35% Epic | 5% Legend",
+    "premium": "25% Common | 51% Rare | 22% Epic | 2% Legend",
     "elite":   "0% Common | 15% Rare | 55% Epic | 30% Legend",
 }
 CARDS_PER_PAGE    = 10
