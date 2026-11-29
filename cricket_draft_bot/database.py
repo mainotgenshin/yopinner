@@ -1270,7 +1270,7 @@ async def purge_card_from_all_users(player_id: str, fmt: str) -> int:
 
 PACK_ODDS = {
     "basic":   {"legend": 0,  "epic": 5,  "rare": 35, "common": 60},
-    "premium": {"legend": 5,  "epic": 35, "rare": 45, "common": 15},
+    "premium": {"legend": 2,  "epic": 22, "rare": 51, "common": 25},
     "elite":   {"legend": 30, "epic": 55, "rare": 15, "common": 0},
 }
 
