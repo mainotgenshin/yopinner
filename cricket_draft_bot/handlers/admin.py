@@ -16,6 +16,415 @@ def esc(t):
 
 logger = logging.getLogger(__name__)
 
+# ── Pending admin disambiguation picks (for /setstats & /update_image*) ──────
+_PENDING_ADMIN_PICKS: dict = {}
+_PENDING_PICK_TTL = 600.0  # 10 minutes
+_ADMIN_SPORT_LABELS = {
+    'cricket':  ('🏏', 'Cricket'),
+    'kabaddi':  ('🤸', 'PKL'),
+    'pkl':      ('🤸', 'PKL'),
+    'football': ('⚽', 'FIFA'),
+    'fifa':     ('⚽', 'FIFA'),
+    'wwe':      ('🤼', 'WWE'),
+}
+
+
+def _store_pending_pick(payload: dict) -> str:
+    """Stores a pending admin player-selection payload and returns an 8-char token."""
+    now = time.time()
+    if len(_PENDING_ADMIN_PICKS) > 200:
+        stale = [k for k, v in _PENDING_ADMIN_PICKS.items() if now - v.get("created_at", 0) > _PENDING_PICK_TTL]
+        for k in stale:
+            _PENDING_ADMIN_PICKS.pop(k, None)
+    token = uuid.uuid4().hex[:8]
+    payload["created_at"] = now
+    _PENDING_ADMIN_PICKS[token] = payload
+    return token
+
+
+async def _resolve_player_or_prompt(
+    message,
+    admin_id: int,
+    name: str,
+    sport_filter: str | None,
+    pending_payload: dict,
+    action_label: str,
+    not_found_msg: str | None = None,
+):
+    """
+    Search for `name` (optionally scoped by `sport_filter`).
+    Returns the matched player dict if unambiguous (1 result or 1 exact name match).
+    Otherwise sends an inline-button disambiguation prompt and returns None.
+    """
+    import html as _html
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from database import search_players_by_name
+
+    results = await search_players_by_name(name, sport_filter, limit=25)
+    if not results:
+        if not_found_msg:
+            await message.reply_text(not_found_msg)
+        else:
+            hint = f" (sport={sport_filter})" if sport_filter else ""
+            await message.reply_text(f"❌ Player '{name}'{hint} not found.")
+        return None
+
+    if len(results) == 1:
+        return results[0]
+
+    exact = [r for r in results if str(r.get("name") or "").lower() == name.lower()]
+    if len(exact) == 1:
+        return exact[0]
+
+    target_all = exact if len(exact) > 1 else results
+    display = target_all[:8]
+    pending_payload["admin_id"] = admin_id
+    pending_payload["candidates"] = [r["player_id"] for r in display]
+    token = _store_pending_pick(pending_payload)
+
+    buttons = []
+    for idx, r in enumerate(display):
+        sp = (r.get("sport") or "cricket").lower()
+        s_icon, s_name = _ADMIN_SPORT_LABELS.get(sp, ('🏏', 'Cricket'))
+        buttons.append([
+            InlineKeyboardButton(
+                f"{s_icon} {r['name']} ({s_name})",
+                callback_data=f"adm_pick|{token}|{idx}",
+            )
+        ])
+    buttons.append([InlineKeyboardButton("❌ Cancel", callback_data=f"adm_pick|{token}|x")])
+
+    header = (
+        f"🔍 <b>Multiple players found matching</b> <code>{_html.escape(name)}</code>:\n\n"
+        f"Tap a player below to {action_label}:"
+    )
+    if len(target_all) > 8:
+        header += f"\n<i>(Showing first 8 of {len(target_all)} matches)</i>"
+
+    await message.reply_text(header, reply_markup=InlineKeyboardMarkup(buttons), parse_mode="HTML")
+    return None
+
+
+async def _apply_set_stats(p: dict, kwargs: dict) -> tuple[bool, str, bool]:
+    """
+    Apply stat kwargs to player `p` and persist to DB.
+    Returns (success, response_text, use_markdown).
+    """
+    from database import save_player
+
+    sport = p.get('sport', 'cricket')
+    stats = p.get('stats', {})
+    changes = []
+
+    if sport == 'wwe':
+        wwe_key_map = {
+            'power': 'power', 'speed': 'speed',
+            'technique': 'technique', 'tech': 'technique',
+            'stamina': 'stamina', 'stam': 'stamina',
+            'durability': 'durability', 'dur': 'durability',
+            'charisma': 'charisma', 'char': 'charisma',
+            'aggression': 'aggression', 'agg': 'aggression',
+            'intelligence': 'intelligence', 'intel': 'intelligence',
+            'aerial': 'aerial',
+            'submission': 'submission', 'sub': 'submission',
+        }
+        wwe_stats = stats.get('wwe', {})
+        has_updates = False
+        for k, v in kwargs.items():
+            if k == 'format': continue
+            sk = wwe_key_map.get(k)
+            if not sk: continue
+            try:
+                val = max(1, min(100, int(v)))
+                old = wwe_stats.get(sk, 'N/A')
+                wwe_stats[sk] = val
+                changes.append(f"WWE {sk}: {old} → {val}")
+                has_updates = True
+            except ValueError:
+                return False, f"❌ Invalid value for {k}: `{v}` (must be 1-100)", True
+        if not has_updates:
+            return (
+                False,
+                "⚠️ No valid WWE stats found.\nKeys: power, speed, tech, stamina, dur, char, agg, intel, aerial, sub",
+                True,
+            )
+        stats['wwe'] = wwe_stats
+
+    elif sport in ('football', 'fifa'):
+        fifa_key_map = {
+            'st': 'ST', 'cf': 'CF', 'gk': 'GK',
+            'lw': 'LW', 'rw': 'RW', 'cam': 'CAM',
+            'cm': 'CM', 'cdm': 'CDM', 'cb': 'CB',
+            'lb': 'LB', 'rb': 'RB',
+        }
+        fifa_stats = stats.get('fifa', {})
+        has_updates = False
+        for k, v in kwargs.items():
+            if k in ('format', 'sport'): continue
+            if k in ('overall', 'ovr'):
+                try:
+                    val = max(1, min(100, int(v)))
+                    old = p.get('overall', 'N/A')
+                    p['overall'] = val
+                    changes.append(f"FIFA Overall: {old} → {val}")
+                    has_updates = True
+                except ValueError:
+                    return False, f"❌ Invalid value for {k}: `{v}` (must be 1-100)", True
+                continue
+            sk = fifa_key_map.get(k)
+            if not sk: continue
+            try:
+                val = max(1, min(100, int(v)))
+                old = fifa_stats.get(sk, 'N/A')
+                fifa_stats[sk] = val
+                changes.append(f"FIFA {sk}: {old} → {val}")
+                has_updates = True
+            except ValueError:
+                return False, f"❌ Invalid value for {k}: `{v}` (must be 1-100)", True
+        if not has_updates:
+            return (
+                False,
+                "⚠️ No valid FIFA stats found.\nKeys: overall, st, cf, gk, lw, rw, cam, cm, cdm, cb, lb, rb",
+                True,
+            )
+        stats['fifa'] = fifa_stats
+
+    elif sport in ('kabaddi', 'pkl'):
+        pkl_key_map = {
+            'cap': 'captain', 'captain': 'captain',
+            'raider': 'raider', 'raid': 'raider',
+            'ldef': 'left_defender', 'left_defender': 'left_defender', 'leftdefender': 'left_defender',
+            'rdef': 'right_defender', 'right_defender': 'right_defender', 'rightdefender': 'right_defender',
+            'ar': 'all_rounder', 'all_rounder': 'all_rounder', 'allrounder': 'all_rounder',
+        }
+        pkl_label_map = {
+            'captain': 'Captain',
+            'raider': 'Raider',
+            'left_defender': 'Left Defender',
+            'right_defender': 'Right Defender',
+            'all_rounder': 'All Rounder',
+        }
+        pkl_stats = stats.get('pkl', {})
+        has_updates = False
+        for k, v in kwargs.items():
+            if k in ('format', 'sport'): continue
+            sk = pkl_key_map.get(k)
+            if not sk: continue
+            try:
+                val = max(1, min(100, int(v)))
+                old = pkl_stats.get(sk, 'N/A')
+                pkl_stats[sk] = val
+                clean_lbl = pkl_label_map.get(sk, sk.replace('_', ' ').title())
+                changes.append(f"PKL {clean_lbl}: {old} → {val}")
+                has_updates = True
+            except ValueError:
+                return False, f"❌ Invalid value for {k}: `{v}` (must be 1-100)", True
+        if not has_updates:
+            return False, "⚠️ No valid PKL stats found.\nKeys: cap, raider, ldef, rdef, ar", True
+        stats['pkl'] = pkl_stats
+
+    else:
+        cricket_key_map = {
+            'cap': 'leadership', 'wk': 'wicket_keeping',
+            'top': 'batting_power', 'mid': 'batting_control', 'def': 'batting_defence',
+            'pacer': 'bowling_pace', 'pace': 'bowling_pace',
+            'spinner': 'bowling_spin', 'spin': 'bowling_spin',
+            'all': 'all_round', 'allrounder': 'all_round',
+            'fin': 'finishing', 'field': 'fielding',
+        }
+        target_format = kwargs.get('format', 'all').lower()
+        if target_format not in ['ipl', 'odi', 'test', 'all']:
+            return False, "❌ format must be `ipl`, `odi`, `test`, or `all`.", True
+        modes = ['ipl', 'odi', 'test'] if target_format == 'all' else [target_format]
+        has_updates = False
+        for k, v in kwargs.items():
+            if k in ('format', 'sport'): continue
+            sk = cricket_key_map.get(k)
+            if not sk: continue
+            try:
+                val = max(1, min(100, int(v)))
+                for mode in modes:
+                    if mode not in stats: stats[mode] = {}
+                    old = stats[mode].get(sk, 'N/A')
+                    stats[mode][sk] = val
+                    changes.append(f"{mode.upper()} {k}: {old} → {val}")
+                    has_updates = True
+            except ValueError:
+                return False, f"❌ Invalid value for {k}: `{v}` (must be 1-100)", True
+        if not has_updates:
+            return (
+                False,
+                "⚠️ No valid stats found.\nKeys: cap, wk, top, mid, def, all, pacer, spin, fin, field",
+                True,
+            )
+
+    p['stats'] = stats
+    await save_player(p)
+    summary = "\n".join(esc(c) for c in changes)
+    return True, f"✅ *Updated {esc(p['name'])}*\n\n{summary}", True
+
+
+async def _apply_image_update(
+    bot,
+    chat_id: int,
+    p: dict,
+    target_format: str,
+    url: str | None = None,
+    photo_fid: str | None = None,
+) -> tuple[bool, str, bool]:
+    """
+    Upload/resolve image (only after target player is confirmed) and save to DB.
+    Returns (success, response_text, use_markdown).
+    """
+    from database import save_player, clear_player_cache, _invalidate_card_pool_cache
+
+    if not photo_fid and url:
+        try:
+            sent = await bot.send_photo(
+                chat_id=chat_id,
+                photo=url,
+                caption=f"Updated {target_format.upper()} image for {p['name']}",
+            )
+            photo_fid = sent.photo[-1].file_id
+        except Exception as e:
+            return False, f"❌ Failed to load image: {e}", False
+
+    if not photo_fid and not url:
+        return False, "❌ No photo found. Attach a photo or provide URL.", False
+
+    if target_format == "ipl":
+        if photo_fid:
+            p["ipl_image_file_id"] = photo_fid
+        if url:
+            p["ipl_image_url"] = url
+            p["image_url"] = url
+    elif target_format == "test":
+        if photo_fid and not url:
+            p["image_file_id"] = photo_fid
+        if url:
+            p["test_image_url"] = url
+            p["image_url"] = url
+    elif target_format == "fifa":
+        if photo_fid:
+            p["image_file_id"] = photo_fid
+        if url:
+            p["fifa_image_url"] = url
+            p["image_url"] = url
+    elif target_format == "wwe":
+        if photo_fid:
+            p["image_file_id"] = photo_fid
+        if url:
+            p["wwe_image_url"] = url
+            p["image_url"] = url
+    elif target_format == "pkl":
+        if "cards" not in p or not isinstance(p["cards"], dict):
+            p["cards"] = {}
+        if "pkl" not in p["cards"] or not isinstance(p["cards"]["pkl"], dict):
+            p["cards"]["pkl"] = {}
+        if photo_fid:
+            p["image_file_id"] = photo_fid
+        if url:
+            p["cards"]["pkl"]["image"] = url
+            p["pkl_image_url"] = url
+            p["image_url"] = url
+        elif photo_fid:
+            p["cards"]["pkl"]["image"] = photo_fid
+    else:  # odi (default cricket)
+        if photo_fid:
+            p["image_file_id"] = photo_fid
+            p["odi_image_file_id"] = photo_fid
+        if url:
+            p["odi_image_url"] = url
+            p["image_url"] = url
+
+    await save_player(p)
+    clear_player_cache()
+    _invalidate_card_pool_cache()
+    return True, f"✅ {target_format.upper()} image & Web URL updated for *{esc(p['name'])}*.", True
+
+
+async def cb_admin_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handles inline player disambiguation clicks from /setstats and /update_image*."""
+    query = update.callback_query
+    if not query:
+        return
+    if not await can_manage_bot(query.from_user.id):
+        from utils.rate_limit import safe_answer_unauthorized
+        await safe_answer_unauthorized(query, "⛔ This action is restricted to Bot Admins.")
+        return
+
+    parts = (query.data or "").split("|", 2)
+    if len(parts) != 3:
+        await query.answer("❌ Invalid selection.", show_alert=True)
+        return
+    _, token, choice = parts
+
+    pending = _PENDING_ADMIN_PICKS.get(token)
+    if not pending or (time.time() - pending.get("created_at", 0) > _PENDING_PICK_TTL):
+        _PENDING_ADMIN_PICKS.pop(token, None)
+        await query.answer("⌛ Selection expired. Please run the command again.", show_alert=True)
+        try:
+            await query.edit_message_text("⌛ Selection expired. Please run the command again.")
+        except Exception:
+            pass
+        return
+
+    if query.from_user.id != pending.get("admin_id"):
+        from utils.rate_limit import safe_answer_unauthorized
+        await safe_answer_unauthorized(query, "⛔ Only the admin who ran this command can choose.")
+        return
+
+    _PENDING_ADMIN_PICKS.pop(token, None)
+
+    if choice == "x":
+        await query.answer("Cancelled.")
+        try:
+            await query.edit_message_text("❌ Cancelled.")
+        except Exception:
+            pass
+        return
+
+    try:
+        idx = int(choice)
+        player_id = pending["candidates"][idx]
+    except (ValueError, IndexError):
+        await query.answer("❌ Invalid player choice.", show_alert=True)
+        return
+
+    from database import get_player
+    p = await get_player(player_id)
+    if not p:
+        await query.answer("❌ Player not found.", show_alert=True)
+        try:
+            await query.edit_message_text("❌ Player not found in database.")
+        except Exception:
+            pass
+        return
+
+    await query.answer("Updating...")
+    action_type = pending.get("type")
+    if action_type == "setstats":
+        _, resp_text, use_md = await _apply_set_stats(p, pending["kwargs"])
+    elif action_type == "update_image":
+        _, resp_text, use_md = await _apply_image_update(
+            context.bot,
+            update.effective_chat.id,
+            p,
+            pending["format"],
+            url=pending.get("url"),
+            photo_fid=pending.get("photo_fid"),
+        )
+    else:
+        resp_text, use_md = "❌ Unknown pending action.", False
+
+    try:
+        await query.edit_message_text(resp_text, parse_mode="Markdown" if use_md else None)
+    except Exception:
+        try:
+            await query.edit_message_text(resp_text)
+        except Exception:
+            pass
+
 async def add_player(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     /add_player name=Rohit Sharma roles=Captain,Hitting image=http...
@@ -1282,213 +1691,26 @@ async def set_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if sport_filter == 'fifa': sport_filter = 'football'
         if sport_filter in ('pkl', 'kabadi'): sport_filter = 'kabaddi'
 
-    from database import search_players_by_name, save_player
-    results = await search_players_by_name(player_name, sport_filter)
-
-    if not results:
-        hint = f" (sport={sport_filter})" if sport_filter else ""
-        await message.reply_text(f"❌ Player '{player_name}'{hint} not found.")
+    if not any(k != 'format' for k in kwargs):
+        await message.reply_text(
+            "⚠️ No stat values provided. Example: `/setstats Sachin cap=90`",
+            parse_mode="Markdown"
+        )
         return
 
-    if len(results) > 1:
-        # Check for exact match first
-        exact = [r for r in results if r['name'].lower() == player_name.lower()]
-        if len(exact) == 1:
-            p = exact[0]
-        else:
-            names = [f"`{r['name']}` (sport={r.get('sport','?')})" for r in results[:5]]
-            if len(results) > 5:
-                names.append("...")
-            await message.reply_text(
-                f"⚠️ Multiple players found matching `{player_name}`:\n"
-                + "\n".join(names)
-                + "\n\nPlease be more specific or add `sport=cricket/football/wwe/pkl` to target the right player.",
-                parse_mode="Markdown"
-            )
-            return
-    else:
-        p = results[0]
-
-    sport = p.get('sport', 'cricket')
-    stats = p.get('stats', {})
-    changes = []
-
-    # ── WWE path ─────────────────────────────────────────────────────────────
-    if sport == 'wwe':
-        wwe_key_map = {
-            'power': 'power', 'speed': 'speed',
-            'technique': 'technique', 'tech': 'technique',
-            'stamina': 'stamina', 'stam': 'stamina',
-            'durability': 'durability', 'dur': 'durability',
-            'charisma': 'charisma', 'char': 'charisma',
-            'aggression': 'aggression', 'agg': 'aggression',
-            'intelligence': 'intelligence', 'intel': 'intelligence',
-            'aerial': 'aerial',
-            'submission': 'submission', 'sub': 'submission',
-        }
-        wwe_stats = stats.get('wwe', {})
-        has_updates = False
-        for k, v in kwargs.items():
-            if k == 'format': continue
-            sk = wwe_key_map.get(k)
-            if not sk:
-                continue
-            try:
-                val = max(1, min(100, int(v)))
-                old = wwe_stats.get(sk, 'N/A')
-                wwe_stats[sk] = val
-                changes.append(f"WWE {sk}: {old} → {val}")
-                has_updates = True
-            except ValueError:
-                await message.reply_text(f"❌ Invalid value for {k}: `{v}` (must be 1-100)", parse_mode="Markdown")
-                return
-        if not has_updates:
-            await message.reply_text(
-                "⚠️ No valid WWE stats found.\n"
-                "Keys: power, speed, tech, stamina, dur, char, agg, intel, aerial, sub",
-                parse_mode="Markdown"
-            )
-            return
-        stats['wwe'] = wwe_stats
-
-    # ── FIFA / Football path ─────────────────────────────────────────────────
-    elif sport in ('football', 'fifa'):
-        fifa_key_map = {
-            'st': 'ST', 'cf': 'CF', 'gk': 'GK',
-            'lw': 'LW', 'rw': 'RW', 'cam': 'CAM',
-            'cm': 'CM', 'cdm': 'CDM', 'cb': 'CB',
-            'lb': 'LB', 'rb': 'RB',
-        }
-        fifa_stats = stats.get('fifa', {})
-        has_updates = False
-        for k, v in kwargs.items():
-            if k in ('format', 'sport'): continue
-            if k in ('overall', 'ovr'):
-                try:
-                    val = max(1, min(100, int(v)))
-                    old = p.get('overall', 'N/A')
-                    p['overall'] = val
-                    changes.append(f"FIFA Overall: {old} → {val}")
-                    has_updates = True
-                except ValueError:
-                    await message.reply_text(f"❌ Invalid value for {k}: `{v}` (must be 1-100)", parse_mode="Markdown")
-                    return
-                continue
-            sk = fifa_key_map.get(k)
-            if not sk: continue
-            try:
-                val = max(1, min(100, int(v)))
-                old = fifa_stats.get(sk, 'N/A')
-                fifa_stats[sk] = val
-                changes.append(f"FIFA {sk}: {old} → {val}")
-                has_updates = True
-            except ValueError:
-                await message.reply_text(f"❌ Invalid value for {k}: `{v}` (must be 1-100)", parse_mode="Markdown")
-                return
-        if not has_updates:
-            await message.reply_text(
-                "⚠️ No valid FIFA stats found.\n"
-                "Keys: overall, st, cf, gk, lw, rw, cam, cm, cdm, cb, lb, rb",
-                parse_mode="Markdown"
-            )
-            return
-        stats['fifa'] = fifa_stats
-
-    # ── PKL / Kabaddi path ───────────────────────────────────────────────────
-    elif sport in ('kabaddi', 'pkl'):
-        pkl_key_map = {
-            'cap': 'captain', 'captain': 'captain',
-            'raider': 'raider', 'raid': 'raider',
-            'ldef': 'left_defender', 'left_defender': 'left_defender', 'leftdefender': 'left_defender',
-            'rdef': 'right_defender', 'right_defender': 'right_defender', 'rightdefender': 'right_defender',
-            'ar': 'all_rounder', 'all_rounder': 'all_rounder', 'allrounder': 'all_rounder',
-        }
-        pkl_label_map = {
-            'captain': 'Captain',
-            'raider': 'Raider',
-            'left_defender': 'Left Defender',
-            'right_defender': 'Right Defender',
-            'all_rounder': 'All Rounder',
-        }
-        pkl_stats = stats.get('pkl', {})
-        has_updates = False
-        for k, v in kwargs.items():
-            if k in ('format', 'sport'): continue
-            sk = pkl_key_map.get(k)
-            if not sk: continue
-            try:
-                val = max(1, min(100, int(v)))
-                old = pkl_stats.get(sk, 'N/A')
-                pkl_stats[sk] = val
-                clean_lbl = pkl_label_map.get(sk, sk.replace('_', ' ').title())
-                changes.append(f"PKL {clean_lbl}: {old} → {val}")
-                has_updates = True
-            except ValueError:
-                await message.reply_text(f"❌ Invalid value for {k}: `{v}` (must be 1-100)", parse_mode="Markdown")
-                return
-        if not has_updates:
-            await message.reply_text(
-                "⚠️ No valid PKL stats found.\n"
-                "Keys: cap, raider, ldef, rdef, ar",
-                parse_mode="Markdown"
-            )
-            return
-        stats['pkl'] = pkl_stats
-
-    # ── Cricket path ──────────────────────────────────────────────────────────
-    else:
-        cricket_key_map = {
-            'cap': 'leadership', 'wk': 'wicket_keeping',
-            'top': 'batting_power', 'mid': 'batting_control', 'def': 'batting_defence',
-            'pacer': 'bowling_pace', 'pace': 'bowling_pace',
-            'spinner': 'bowling_spin', 'spin': 'bowling_spin',
-            'all': 'all_round', 'allrounder': 'all_round',
-            'fin': 'finishing', 'field': 'fielding',
-        }
-        target_format = kwargs.get('format', 'all').lower()
-        if target_format not in ['ipl', 'odi', 'test', 'all']:
-            await message.reply_text("❌ format must be `ipl`, `odi`, `test`, or `all`.", parse_mode="Markdown")
-            return
-        if target_format == 'all':
-            modes = ['ipl', 'odi', 'test']
-        elif target_format == 'ipl':
-            modes = ['ipl']
-        elif target_format == 'odi':
-            modes = ['odi']
-        else:
-            modes = ['test']
-        has_updates = False
-        for k, v in kwargs.items():
-            if k in ('format', 'sport'): continue
-            sk = cricket_key_map.get(k)
-            if not sk: continue
-            try:
-                val = max(1, min(100, int(v)))
-                for mode in modes:
-                    if mode not in stats: stats[mode] = {}
-                    old = stats[mode].get(sk, 'N/A')
-                    stats[mode][sk] = val
-                    changes.append(f"{mode.upper()} {k}: {old} → {val}")
-                    has_updates = True
-            except ValueError:
-                await message.reply_text(f"❌ Invalid value for {k}: `{v}` (must be 1-100)", parse_mode="Markdown")
-                return
-        if not has_updates:
-            await message.reply_text(
-                "⚠️ No valid stats found.\nKeys: cap, wk, top, mid, def, all, pacer, spin, fin, field",
-                parse_mode="Markdown"
-            )
-            return
-
-    p['stats'] = stats
-    await save_player(p)
-
-    summary_lines = [esc(c) for c in changes]
-    summary = "\n".join(summary_lines)
-    await message.reply_text(
-        f"✅ *Updated {esc(p['name'])}*\n\n{summary}",
-        parse_mode="Markdown"
+    p = await _resolve_player_or_prompt(
+        message,
+        update.effective_user.id,
+        player_name,
+        sport_filter,
+        {"type": "setstats", "kwargs": kwargs},
+        action_label="update their stats",
     )
+    if not p:
+        return
+
+    _, resp_text, use_md = await _apply_set_stats(p, kwargs)
+    await message.reply_text(resp_text, parse_mode="Markdown" if use_md else None)
 
 
 
@@ -1809,42 +2031,45 @@ async def remove_player_wwe(update, context):
 async def update_image_wwe(update, context):
     """/update_imagewwe Name URL (or send photo with caption /update_imagewwe Name)"""
     if not await check_admin(update): return
-    text = (update.message.caption or update.message.text or "").replace("/update_imagewwe", "").strip()
+    import re
+    msg = update.effective_message
+    if not msg:
+        return
+    raw_text = msg.caption or msg.text or ""
+    text = re.sub(r'^/update_imagewwe(@\w+)?\s*', '', raw_text, flags=re.IGNORECASE).strip()
+
     photo_fid = None
     url = None
-    if update.message.photo:
-        photo_fid = update.message.photo[-1].file_id
+    if msg.photo:
+        photo_fid = msg.photo[-1].file_id
         name = text
     else:
         parts = text.rsplit(" ", 1)
-        if len(parts) < 2:
-            await update.message.reply_text("Usage: /update_imagewwe Name URL (or attach photo with caption)")
+        if len(parts) < 2 or not parts[1].strip().lower().startswith(("http://", "https://")):
+            await msg.reply_text("Usage: /update_imagewwe Name URL (or attach photo with caption)")
             return
         name, url = parts[0].strip(), parts[1].strip()
-        try:
-            msg = await context.bot.send_photo(
-                chat_id=update.effective_chat.id,
-                photo=url, caption=f"Updated image: {name}"
-            )
-            photo_fid = msg.photo[-1].file_id
-        except Exception as e:
-            await update.message.reply_text(f"❌ Failed to load image: {e}")
-            return
 
-    from database import get_player_by_name_and_sport, save_player, _invalidate_card_pool_cache
-    p = await get_player_by_name_and_sport(name, "wwe")
-    if not p:
-        await update.message.reply_text(f"❌ WWE superstar not found: {name}")
+    if not name:
+        await msg.reply_text("Usage: /update_imagewwe Name URL (or attach photo with caption)")
         return
 
-    if photo_fid:
-        p["image_file_id"] = photo_fid
-    if url:
-        p["wwe_image_url"] = url
-        p["image_url"] = url
-    await save_player(p)
-    _invalidate_card_pool_cache()
-    await update.message.reply_text(f"✅ WWE image & Web URL updated for {esc(p['name'])}.", parse_mode="Markdown")
+    p = await _resolve_player_or_prompt(
+        msg,
+        update.effective_user.id,
+        name,
+        "wwe",
+        {"type": "update_image", "format": "wwe", "url": url, "photo_fid": photo_fid},
+        action_label="update their WWE image",
+        not_found_msg=f"❌ WWE superstar not found: {name}",
+    )
+    if not p:
+        return
+
+    _, resp_text, use_md = await _apply_image_update(
+        context.bot, update.effective_chat.id, p, "wwe", url=url, photo_fid=photo_fid
+    )
+    await msg.reply_text(resp_text, parse_mode="Markdown" if use_md else None)
 
 
 
@@ -2341,20 +2566,24 @@ async def update_image_command(update, context):
     if not await check_admin(update): return
     import re
 
-    msg = update.message or (update.callback_query.message if update.callback_query else None)
+    msg = update.effective_message or (update.callback_query.message if update.callback_query else None)
     if not msg:
         return
 
     raw_text = msg.caption or msg.text or ""
-    text = raw_text.replace("/update_image", "").strip()
-    # Strip any @botname suffix
-    text = re.sub(r"^@\S+\s*", "", text).strip()
+    text = re.sub(r'^/update_image(@\w+)?\s*', '', raw_text, flags=re.IGNORECASE).strip()
 
-    parts = text.rsplit(" ", 1)
-    if len(parts) < 2:
-        await msg.reply_text("Usage: /update_image Name [format=ipl|odi|test|fifa|wwe|pkl] URL")
-        return
-    rest, url = parts[0].strip(), parts[1].strip()
+    photo_fid = None
+    url = None
+    if msg.photo:
+        photo_fid = msg.photo[-1].file_id
+        rest = text
+    else:
+        parts = text.rsplit(" ", 1)
+        if len(parts) < 2 or not parts[1].strip().lower().startswith(("http://", "https://")):
+            await msg.reply_text("Usage: /update_image Name [format=ipl|odi|test|fifa|wwe|pkl] URL (or attach photo with caption)")
+            return
+        rest, url = parts[0].strip(), parts[1].strip()
 
     # Match format
     fmt_m = re.search(r"format=(ipl|odi|test|fifa|wwe|pkl|kabaddi)", rest, re.IGNORECASE)
@@ -2373,59 +2602,33 @@ async def update_image_command(update, context):
         else:
             target_format = "odi"
             name = rest
-    from database import get_player_by_name, get_player_by_name_and_sport, save_player, clear_player_cache
+
+    if not name:
+        await msg.reply_text("Usage: /update_image Name [format=ipl|odi|test|fifa|wwe|pkl] URL")
+        return
+
     sport_map = {
         "ipl": "cricket", "odi": "cricket", "test": "cricket",
         "fifa": "football", "wwe": "wwe", "pkl": "kabaddi"
     }
     target_sport = sport_map.get(target_format, "cricket")
-    p = await get_player_by_name_and_sport(name, target_sport)
+
+    p = await _resolve_player_or_prompt(
+        msg,
+        update.effective_user.id,
+        name,
+        target_sport,
+        {"type": "update_image", "format": target_format, "url": url, "photo_fid": photo_fid},
+        action_label=f"update their {target_format.upper()} image",
+        not_found_msg=f"❌ Player not found in sport '{target_sport}': {name}",
+    )
     if not p:
-        p_fallback = await get_player_by_name(name)
-        if p_fallback and (p_fallback.get("sport") == target_sport or (target_sport == "cricket" and p_fallback.get("sport") in ("cricket", None))):
-            p = p_fallback
-    if not p:
-        await msg.reply_text(f"Player not found in sport '{target_sport}': {name}")
         return
-    try:
-        sent = await context.bot.send_photo(chat_id=update.effective_chat.id, photo=url, caption=f"Updated {target_format.upper()} image for {p['name']}")
-        fid = sent.photo[-1].file_id
-        if target_format == "ipl":
-            p["ipl_image_file_id"] = fid
-            p["ipl_image_url"] = url
-            p["image_url"] = url
-        elif target_format == "test":
-            p["test_image_url"] = url
-            p["image_url"] = url
-        elif target_format == "fifa":
-            p["fifa_image_url"] = url
-            p["image_url"] = url
-            p["image_file_id"] = fid
-        elif target_format == "wwe":
-            p["wwe_image_url"] = url
-            p["image_url"] = url
-            p["image_file_id"] = fid
-        elif target_format == "pkl":
-            if "cards" not in p or not isinstance(p["cards"], dict):
-                p["cards"] = {}
-            if "pkl" not in p["cards"] or not isinstance(p["cards"]["pkl"], dict):
-                p["cards"]["pkl"] = {}
-            p["cards"]["pkl"]["image"] = url
-            p["pkl_image_url"] = url
-            p["image_url"] = url
-            p["image_file_id"] = fid
-        else:
-            p["image_file_id"] = fid
-            p["odi_image_file_id"] = fid
-            p["odi_image_url"] = url
-            p["image_url"] = url
-        await save_player(p)
-        clear_player_cache()
-        from database import _invalidate_card_pool_cache
-        _invalidate_card_pool_cache()
-        await msg.reply_text(f"✅ {target_format.upper()} image & Web URL updated for *{esc(p['name'])}*.", parse_mode="Markdown")
-    except Exception as e:
-        await msg.reply_text(f"❌ Failed: {e}")
+
+    _, resp_text, use_md = await _apply_image_update(
+        context.bot, update.effective_chat.id, p, target_format, url=url, photo_fid=photo_fid
+    )
+    await msg.reply_text(resp_text, parse_mode="Markdown" if use_md else None)
 
 
 
@@ -2733,43 +2936,47 @@ async def handle_broadcast_callback(update: Update, context: ContextTypes.DEFAUL
 async def update_image_fifa(update, context):
     """/update_imagefifa Name URL"""
     if not await check_admin(update): return
-    text = (update.message.caption or update.message.text or "").replace("/update_imagefifa", "").strip()
+    import re
+    msg = update.effective_message
+    if not msg:
+        return
+    raw_text = msg.caption or msg.text or ""
+    text = re.sub(r'^/update_imagefifa(@\w+)?\s*', '', raw_text, flags=re.IGNORECASE).strip()
+
     photo_fid = None
     url = None
-    if update.message.photo:
-        photo_fid = update.message.photo[-1].file_id
-    name = text
-    if not photo_fid:
+    if msg.photo:
+        photo_fid = msg.photo[-1].file_id
+        name = text
+    else:
         parts = text.split()
         if parts and parts[-1].startswith("http"):
             url = parts[-1]
-            name = " ".join(parts[:-1])
-            try:
-                m = await context.bot.send_photo(chat_id=update.effective_chat.id, photo=url, caption=f"Updated: {name}")
-                photo_fid = m.photo[-1].file_id
-            except Exception as e:
-                await update.message.reply_text(f"❌ Failed to load image: {e}")
-                return
-    from database import get_player_by_name, get_player_by_name_and_sport, save_player
-    p = await get_player_by_name_and_sport(name, "football")
-    if not p:
-        p_fallback = await get_player_by_name(name)
-        if p_fallback and p_fallback.get("sport") == "football":
-            p = p_fallback
-    if not p:
-        await update.message.reply_text(f"❌ FIFA player not found: {name}")
+            name = " ".join(parts[:-1]).strip()
+        else:
+            await msg.reply_text("Usage: /update_imagefifa Name URL (or attach photo with caption)")
+            return
+
+    if not name:
+        await msg.reply_text("Usage: /update_imagefifa Name URL (or attach photo with caption)")
         return
-    if photo_fid:
-        p["image_file_id"] = photo_fid
-        if url:
-            p["fifa_image_url"] = url
-            p["image_url"] = url
-        await save_player(p)
-        from database import _invalidate_card_pool_cache
-        _invalidate_card_pool_cache()
-        await update.message.reply_text(f"✅ Updated FIFA image & Web URL for *{esc(p['name'])}*.", parse_mode="Markdown")
-    else:
-        await update.message.reply_text("❌ No photo found. Attach a photo or provide URL.")
+
+    p = await _resolve_player_or_prompt(
+        msg,
+        update.effective_user.id,
+        name,
+        "football",
+        {"type": "update_image", "format": "fifa", "url": url, "photo_fid": photo_fid},
+        action_label="update their FIFA image",
+        not_found_msg=f"❌ FIFA player not found: {name}",
+    )
+    if not p:
+        return
+
+    _, resp_text, use_md = await _apply_image_update(
+        context.bot, update.effective_chat.id, p, "fifa", url=url, photo_fid=photo_fid
+    )
+    await msg.reply_text(resp_text, parse_mode="Markdown" if use_md else None)
 
 
 
@@ -3376,10 +3583,9 @@ async def update_image_pkl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_admin(update): return
     msg = update.effective_message
     if not msg: return
-    raw_text = msg.caption or msg.text or ""
-    text = raw_text.replace("/update_imagepkl", "").replace("/updateimagepkl", "").strip()
     import re
-    text = re.sub(r"^@\S+\s*", "", text).strip()
+    raw_text = msg.caption or msg.text or ""
+    text = re.sub(r'^/update_?imagepkl(@\w+)?\s*', '', raw_text, flags=re.IGNORECASE).strip()
 
     photo_fid = None
     url = None
@@ -3388,44 +3594,31 @@ async def update_image_pkl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         name = text
     else:
         parts = text.rsplit(" ", 1)
-        if len(parts) < 2:
+        if len(parts) < 2 or not parts[1].strip().lower().startswith(("http://", "https://")):
             await msg.reply_text("Usage: /update_imagepkl Name URL (or attach photo with caption)")
             return
         name, url = parts[0].strip(), parts[1].strip()
-        try:
-            m = await context.bot.send_photo(
-                chat_id=update.effective_chat.id,
-                photo=url, caption=f"Updated PKL image: {name}"
-            )
-            photo_fid = m.photo[-1].file_id
-        except Exception as e:
-            await msg.reply_text(f"❌ Failed to load image: {e}")
-            return
 
-    from database import get_player_by_name_and_sport, get_player_by_name, save_player, _invalidate_card_pool_cache, clear_player_cache
-    p = await get_player_by_name_and_sport(name, "kabaddi") or await get_player_by_name(name)
-    if not p:
-        await msg.reply_text(f"❌ PKL player not found: {name}")
+    if not name:
+        await msg.reply_text("Usage: /update_imagepkl Name URL (or attach photo with caption)")
         return
 
-    if "cards" not in p or not isinstance(p["cards"], dict):
-        p["cards"] = {}
-    if "pkl" not in p["cards"] or not isinstance(p["cards"]["pkl"], dict):
-        p["cards"]["pkl"] = {}
+    p = await _resolve_player_or_prompt(
+        msg,
+        update.effective_user.id,
+        name,
+        "kabaddi",
+        {"type": "update_image", "format": "pkl", "url": url, "photo_fid": photo_fid},
+        action_label="update their PKL image",
+        not_found_msg=f"❌ PKL player not found: {name}",
+    )
+    if not p:
+        return
 
-    if photo_fid:
-        p["image_file_id"] = photo_fid
-    if url:
-        p["cards"]["pkl"]["image"] = url
-        p["pkl_image_url"] = url
-        p["image_url"] = url
-    elif photo_fid:
-        p["cards"]["pkl"]["image"] = photo_fid
-
-    await save_player(p)
-    clear_player_cache()
-    _invalidate_card_pool_cache()
-    await msg.reply_text(f"✅ Updated PKL image & Web URL for *{esc(p['name'])}*.", parse_mode="Markdown")
+    _, resp_text, use_md = await _apply_image_update(
+        context.bot, update.effective_chat.id, p, "pkl", url=url, photo_fid=photo_fid
+    )
+    await msg.reply_text(resp_text, parse_mode="Markdown" if use_md else None)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
