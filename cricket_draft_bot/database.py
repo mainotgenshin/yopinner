@@ -207,7 +207,7 @@ async def get_player_by_name(name_query: str) -> Optional[Dict[str, Any]]:
         return data
     return None
 
-async def search_players_by_name(name_query: str, sport: Optional[str] = None, sport_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+async def search_players_by_name(name_query: str, sport: Optional[str] = None, sport_filter: Optional[str] = None, limit: int = 10) -> List[Dict[str, Any]]:
     sport = sport or sport_filter
     db = get_db()
     regex = re.compile(re.escape(name_query), re.IGNORECASE)
@@ -234,12 +234,26 @@ async def search_players_by_name(name_query: str, sport: Optional[str] = None, s
         else:
             query["sport"] = sport
         
-    cursor = db.players.find(query).limit(10)
+    fetch_cap = max(limit, 50)
+    cursor = db.players.find(query).limit(fetch_cap)
     results = []
     async for doc in cursor:
         doc.pop('_id', None)
         results.append(doc)
-    return results
+
+    q_lower = name_query.strip().lower()
+    def _rank(p: dict) -> tuple:
+        pname = str(p.get("name") or "").lower()
+        if pname == q_lower:
+            return (0, pname)
+        if pname.startswith(q_lower):
+            return (1, pname)
+        if q_lower in pname:
+            return (2, pname)
+        return (3, pname)
+
+    results.sort(key=_rank)
+    return results[:limit]
 
 async def delete_player(identifier: str) -> bool:
     """Deletes a player by ID or Name (case-insensitive)."""
@@ -750,43 +764,40 @@ async def add_pack_to_all_users(pack_type: str) -> int:
 
 # ── User Cards Collection ────────────────────────────────────────────────────
 
-async def get_user_cards(user_id: int, sport_filter: str = None) -> list:
-    """
-    Returns list of card dicts with player info attached.
-    Each entry: {user_id, player_id, format, quantity, name, rarity, ovr, image}
-    sport_filter: 'cricket' | 'football' | 'wwe' | None (all)
+_USER_CARD_PLAYER_PROJ = {
+    "player_id": 1, "name": 1, "cards": 1, "sport": 1, "ovr": 1, "rarity": 1,
+    "ipl_image_url": 1, "odi_image_url": 1, "test_image_url": 1, "fifa_image_url": 1,
+    "wwe_image_url": 1, "pkl_image_url": 1, "image_url": 1,
+    "ipl_image_file_id": 1, "odi_image_file_id": 1, "fifa_image_file_id": 1,
+    "pkl_image_file_id": 1, "image_file_id": 1
+}
 
-    Uses a single batch $in query for all players instead of N individual
-    get_player() calls — dramatically reduces DB round-trips for large collections.
-    """
-    db = get_db()
-    query: dict = {"user_id": user_id}
-    if sport_filter and str(sport_filter).lower() != "all":
-        sf = str(sport_filter).lower()
-        if sf in ("cricket", "ipl", "odi", "test"):
-            query["format"] = {"$in": ["ipl", "odi", "test"]}
-        elif sf in ("football", "fifa"):
-            query["format"] = "fifa"
-        elif sf in ("kabaddi", "pkl"):
-            query["format"] = "pkl"
-        elif sf == "wwe":
-            query["format"] = "wwe"
 
-    cards = await db.user_cards.find(query).to_list(None)
-    if not cards:
-        return []
+def _resolve_target_sport(sport_filter: str) -> str:
+    sf = str(sport_filter).lower()
+    if sf in ("cricket", "ipl", "odi", "test"):
+        return "cricket"
+    if sf in ("football", "fifa"):
+        return "football"
+    if sf in ("kabaddi", "pkl"):
+        return "kabaddi"
+    if sf == "wwe":
+        return "wwe"
+    return sf
 
-    # Batch-fetch all referenced players in ONE query with trimmed projection (60% lighter network payload)
-    player_ids = list({c["player_id"] for c in cards})
-    player_proj = {
-        "player_id": 1, "name": 1, "cards": 1, "sport": 1, "ovr": 1, "rarity": 1,
-        "ipl_image_url": 1, "odi_image_url": 1, "test_image_url": 1, "fifa_image_url": 1,
-        "wwe_image_url": 1, "pkl_image_url": 1, "image_url": 1,
-        "ipl_image_file_id": 1, "odi_image_file_id": 1, "fifa_image_file_id": 1,
-        "pkl_image_file_id": 1, "image_file_id": 1
-    }
-    player_docs = await db.players.find({"player_id": {"$in": player_ids}}, player_proj).to_list(None)
-    players_by_id = {p["player_id"]: p for p in player_docs}
+
+def _hydrate_user_cards(
+    user_id: int,
+    cards: list,
+    players_by_id: dict,
+    sport_filter: Optional[str] = None,
+) -> list:
+    """Hydrate raw user_cards documents with player metadata and apply optional sport filtering."""
+    target_sport = (
+        _resolve_target_sport(sport_filter)
+        if sport_filter and str(sport_filter).lower() != "all"
+        else None
+    )
 
     result = []
     for card in cards:
@@ -795,32 +806,9 @@ async def get_user_cards(user_id: int, sport_filter: str = None) -> list:
         p = players_by_id.get(pid)
         if not p:
             if card.get("rarity") == "mythical" or card.get("edition_id"):
-                if fmt in ("ipl", "odi", "test"):
-                    card_sport = "cricket"
-                elif fmt == "fifa":
-                    card_sport = "football"
-                elif fmt == "pkl":
-                    card_sport = "kabaddi"
-                elif fmt == "wwe":
-                    card_sport = "wwe"
-                else:
-                    card_sport = "cricket"
-
-                if sport_filter and sport_filter != "all":
-                    sf = str(sport_filter).lower()
-                    if sf in ("cricket", "ipl", "odi", "test"):
-                        target_sport = "cricket"
-                    elif sf in ("football", "fifa"):
-                        target_sport = "football"
-                    elif sf in ("kabaddi", "pkl"):
-                        target_sport = "kabaddi"
-                    elif sf == "wwe":
-                        target_sport = "wwe"
-                    else:
-                        target_sport = sf
-                    if card_sport != target_sport:
-                        continue
-
+                card_sport = _resolve_target_sport(fmt) if fmt in ("ipl", "odi", "test", "fifa", "pkl", "wwe") else "cricket"
+                if target_sport and card_sport != target_sport:
+                    continue
                 result.append({
                     "user_id":   user_id,
                     "player_id": pid,
@@ -836,39 +824,14 @@ async def get_user_cards(user_id: int, sport_filter: str = None) -> list:
             continue
 
         # Determine canonical sport for this card from format first, then player doc
-        if fmt in ("ipl", "odi", "test"):
-            card_sport = "cricket"
-        elif fmt == "fifa":
-            card_sport = "football"
-        elif fmt == "pkl":
-            card_sport = "kabaddi"
-        elif fmt == "wwe":
-            card_sport = "wwe"
+        if fmt in ("ipl", "odi", "test", "fifa", "pkl", "wwe"):
+            card_sport = _resolve_target_sport(fmt)
         else:
             ps = str(p.get("sport") or "").lower()
-            if ps in ("fifa", "football"):
-                card_sport = "football"
-            elif ps in ("pkl", "kabaddi"):
-                card_sport = "kabaddi"
-            elif ps == "wwe":
-                card_sport = "wwe"
-            else:
-                card_sport = "cricket"
+            card_sport = _resolve_target_sport(ps) if ps in ("fifa", "football", "pkl", "kabaddi", "wwe") else "cricket"
 
-        if sport_filter and sport_filter != "all":
-            sf = str(sport_filter).lower()
-            if sf in ("cricket", "ipl", "odi", "test"):
-                target_sport = "cricket"
-            elif sf in ("football", "fifa"):
-                target_sport = "football"
-            elif sf in ("kabaddi", "pkl"):
-                target_sport = "kabaddi"
-            elif sf == "wwe":
-                target_sport = "wwe"
-            else:
-                target_sport = sf
-            if card_sport != target_sport:
-                continue
+        if target_sport and card_sport != target_sport:
+            continue
 
         cards_dict = p.get("cards") if isinstance(p.get("cards"), dict) else {}
         card_data = cards_dict.get(fmt, {}) if isinstance(cards_dict.get(fmt), dict) else {}
@@ -899,6 +862,102 @@ async def get_user_cards(user_id: int, sport_filter: str = None) -> list:
             entry["edition_id"] = card.get("edition_id")
         result.append(entry)
     return result
+
+
+async def get_user_cards(user_id: int, sport_filter: str = None) -> list:
+    """
+    Returns list of card dicts with player info attached.
+    Each entry: {user_id, player_id, format, quantity, name, rarity, ovr, image}
+    sport_filter: 'cricket' | 'football' | 'wwe' | None (all)
+
+    Uses a single batch $in query for all players instead of N individual
+    get_player() calls — dramatically reduces DB round-trips for large collections.
+    """
+    db = get_db()
+    query: dict = {"user_id": user_id}
+    if sport_filter and str(sport_filter).lower() != "all":
+        sf = str(sport_filter).lower()
+        if sf in ("cricket", "ipl", "odi", "test"):
+            query["format"] = {"$in": ["ipl", "odi", "test"]}
+        elif sf in ("football", "fifa"):
+            query["format"] = "fifa"
+        elif sf in ("kabaddi", "pkl"):
+            query["format"] = "pkl"
+        elif sf == "wwe":
+            query["format"] = "wwe"
+
+    cards = await db.user_cards.find(query).to_list(None)
+    if not cards:
+        return []
+
+    # Batch-fetch all referenced players in ONE query with trimmed projection (60% lighter network payload)
+    player_ids = list({c["player_id"] for c in cards})
+    player_docs = await db.players.find({"player_id": {"$in": player_ids}}, _USER_CARD_PLAYER_PROJ).to_list(None)
+    players_by_id = {p["player_id"]: p for p in player_docs}
+    return _hydrate_user_cards(user_id, cards, players_by_id, sport_filter=sport_filter)
+
+
+async def search_user_cards_by_name(user_id: int, name_query: str) -> list:
+    """
+    Targeted lookup of a user's owned cards matching `name_query` (case-insensitive substring).
+    Avoids fetching the user's entire card binder during /viewcard searches while preserving
+    all matching players and formats for disambiguation.
+    """
+    db = get_db()
+    regex = re.compile(re.escape(name_query), re.IGNORECASE)
+    player_docs = await db.players.find({"name": regex}, _USER_CARD_PLAYER_PROJ).to_list(None)
+    players_by_id = {p["player_id"]: p for p in player_docs}
+    matched_pids = list(players_by_id.keys())
+
+    if matched_pids:
+        card_query = {
+            "user_id": user_id,
+            "$or": [{"player_id": {"$in": matched_pids}}, {"name": regex}],
+        }
+    else:
+        card_query = {"user_id": user_id, "name": regex}
+
+    cards = await db.user_cards.find(card_query).to_list(None)
+    if not cards:
+        return []
+
+    missing_pids = list({c["player_id"] for c in cards if c.get("player_id") and c["player_id"] not in players_by_id})
+    if missing_pids:
+        extra_docs = await db.players.find({"player_id": {"$in": missing_pids}}, _USER_CARD_PLAYER_PROJ).to_list(None)
+        for doc in extra_docs:
+            players_by_id[doc["player_id"]] = doc
+
+    return _hydrate_user_cards(user_id, cards, players_by_id)
+
+
+async def get_user_cards_for_player(
+    user_id: int,
+    player_id: Optional[str] = None,
+    fmt: Optional[str] = None,
+    edition_id: Optional[str] = None,
+) -> list:
+    """Targeted lookup of a user's owned card(s) for a specific player_id / format / edition_id."""
+    db = get_db()
+    query: dict = {"user_id": user_id}
+    if edition_id and edition_id != "base":
+        query["edition_id"] = edition_id
+    else:
+        if player_id:
+            query["player_id"] = player_id
+        if fmt:
+            query["format"] = fmt
+
+    cards = await db.user_cards.find(query).to_list(None)
+    if not cards:
+        return []
+
+    pids = list({c["player_id"] for c in cards if c.get("player_id")})
+    players_by_id = {}
+    if pids:
+        player_docs = await db.players.find({"player_id": {"$in": pids}}, _USER_CARD_PLAYER_PROJ).to_list(None)
+        players_by_id = {p["player_id"]: p for p in player_docs}
+
+    return _hydrate_user_cards(user_id, cards, players_by_id)
 
 def _get_card_image(player_doc: dict, fmt: str) -> Optional[str]:
     """Get best available image for a player-format card.
