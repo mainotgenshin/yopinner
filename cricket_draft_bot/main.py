@@ -1289,7 +1289,7 @@ if __name__ == '__main__':
         cb_mc_accept, cb_mc_decline, cb_mc_cancel, cb_mc_toss, cb_mc_decision,
         cb_mc_bowl, cb_mc_shot
     )
-    from handlers.admin import cb_admin_card
+    from handlers.admin import cb_admin_card, cb_admin_pick
 
     application.add_handler(CallbackQueryHandler(cb_mc_accept,   pattern=r"^mc_acc\|"))
     application.add_handler(CallbackQueryHandler(cb_mc_decline,  pattern=r"^mc_dec\|"))
@@ -1299,6 +1299,7 @@ if __name__ == '__main__':
     application.add_handler(CallbackQueryHandler(cb_mc_bowl,     pattern=r"^mc_bowl\|"))
     application.add_handler(CallbackQueryHandler(cb_mc_shot,     pattern=r"^mc_shot\|"))
     application.add_handler(CallbackQueryHandler(cb_admin_card,  pattern=r"^adm_card\|"))
+    application.add_handler(CallbackQueryHandler(cb_admin_pick,  pattern=r"^adm_pick\|"))
 
     # Catch-all callback (must be LAST)
     application.add_handler(CallbackQueryHandler(handle_callback))
