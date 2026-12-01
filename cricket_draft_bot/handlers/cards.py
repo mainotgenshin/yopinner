@@ -841,11 +841,15 @@ async def handle_viewcard(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         return
 
-    from database import get_user_cards, get_db
-    cards = await get_user_cards(user.id)
+    from database import search_user_cards_by_name, get_db
+    cards = await search_user_cards_by_name(user.id, name_query)
     if not cards:
         try:
-            await update.effective_message.reply_text("❌ You don't own any cards yet. Use /pack to get some!", parse_mode="Markdown")
+            has_any = await get_db().user_cards.find_one({"user_id": user.id}, {"_id": 1})
+            if not has_any:
+                await update.effective_message.reply_text("❌ You don't own any cards yet. Use /pack to get some!", parse_mode="Markdown")
+            else:
+                await update.effective_message.reply_text(f"❌ You don't own any card matching *{esc(name_query)}*.", parse_mode="Markdown")
         except Exception:
             pass
         return
@@ -958,9 +962,8 @@ async def cb_vc_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("⏳ Please wait a moment.", show_alert=False)
         return
     await query.answer()
-    from database import get_user_cards
-    cards = await get_user_cards(int(owner_id))
-    player_cards = [c for c in cards if c["player_id"] == player_id]
+    from database import get_user_cards_for_player
+    player_cards = await get_user_cards_for_player(int(owner_id), player_id=player_id)
     if not player_cards:
         await query.edit_message_text("❌ Card not found in your collection.")
         return
@@ -1019,11 +1022,12 @@ async def cb_vc_fmt(update: Update, context: ContextTypes.DEFAULT_TYPE):
             fmt = parts[3]
             ed_id = parts[4] if len(parts) >= 5 else "base"
 
-    from database import get_user_cards
-    cards = await get_user_cards(user_id)
+    from database import get_user_cards_for_player
     if ed_id != "base":
+        cards = await get_user_cards_for_player(user_id, edition_id=ed_id)
         card = next((c for c in cards if c.get("edition_id") == ed_id), None)
     else:
+        cards = await get_user_cards_for_player(user_id, player_id=player_id, fmt=fmt)
         card = next((c for c in cards if c["player_id"] == player_id and c["format"] == fmt and not c.get("edition_id")), None)
         if not card:
             card = next((c for c in cards if c["player_id"] == player_id and c["format"] == fmt), None)
@@ -1181,10 +1185,10 @@ async def handle_viewcard_deeplink(update: Update, context: ContextTypes.DEFAULT
     user = update.effective_user
     if not user or not payload:
         return
-    from database import get_user_cards, get_player
+    from database import get_user_cards_for_player, get_player
     if payload.startswith("ed_"):
-        cards = await get_user_cards(user.id)
         edition_id = payload[3:]
+        cards = await get_user_cards_for_player(user.id, edition_id=edition_id)
         card = next((c for c in cards if c.get("edition_id") == edition_id), None)
         if not card or card.get("quantity", 0) < 1:
             await update.effective_message.reply_text("❌ You don't own this Special Edition card in your collection!")
@@ -1195,7 +1199,7 @@ async def handle_viewcard_deeplink(update: Update, context: ContextTypes.DEFAULT
             await update.effective_message.reply_text("❌ Invalid card link.")
             return
         player_id, fmt = parts[0], parts[1].lower()
-        cards = await get_user_cards(user.id, sport_filter=fmt)
+        cards = await get_user_cards_for_player(user.id, player_id=player_id, fmt=fmt)
         card = next((c for c in cards if c["player_id"] == player_id and c["format"] == fmt and not c.get("edition_id")), None)
         if not card:
             card = next((c for c in cards if c["player_id"] == player_id and c["format"] == fmt), None)
