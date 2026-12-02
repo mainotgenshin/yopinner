@@ -91,6 +91,16 @@ def get_sort_label(criteria: str, order: str) -> str:
         return "📂 Grouped by Format"
     return f"{criteria.title()} ({order.upper()})"
 
+def _find_matching_card(cards: list, player_id: str | None, fmt: str | None, ed_id: str = "base"):
+    """Select the exact matching card from a hydrated list, preferring base cards over editions."""
+    if ed_id and ed_id != "base":
+        return next((c for c in cards if c.get("edition_id") == ed_id), None)
+    card = next((c for c in cards if c["player_id"] == player_id and c["format"] == fmt and not c.get("edition_id")), None)
+    if not card:
+        card = next((c for c in cards if c["player_id"] == player_id and c["format"] == fmt), None)
+    return card
+
+
 def esc(t): return escape_markdown(str(t), version=1)
 
 def _rarity_line(rarity: str, ovr: int, name: str, fmt: str) -> str:
@@ -345,7 +355,7 @@ async def cb_inv_open(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("⏳ Please wait a moment...", show_alert=False); return
     async with lock:
         await query.answer("Opening pack...")
-        from database import use_pack, draw_pack_cards, add_card_to_user, get_user_card, increment_quest_progress, count_user_cards
+        from database import use_pack, draw_pack_cards, add_card_to_user, increment_quest_progress, count_user_cards
         pack_key = f"{tier}_{sport}"
         consumed = await use_pack(user_id, pack_key)
         if not consumed:
@@ -356,25 +366,27 @@ async def cb_inv_open(update: Update, context: ContextTypes.DEFAULT_TYPE):
             from database import add_pack
             await add_pack(user_id, pack_key)
             await query.answer("❌ Card pool is empty. Pack refunded.", show_alert=True); return
-        # Add cards to user collection
+        # Add cards to user collection (add_card_to_user returns new_qty: 1 means NEW)
         card_lines = []
         cards_obtained = 0
         for card in drawn:
-            existing = await get_user_card(user_id, card["player_id"], card["format"])
             new_qty = await add_card_to_user(user_id, card["player_id"], card["format"])
             r_emoji = RARITY_EMOJI.get(card["rarity"], "⚪")
             f_label = FORMAT_LABEL.get(card["format"], card["format"].upper())
             name_safe = html.escape(str(card.get('name', 'Unknown')))
             line = f"• {r_emoji} <b>{name_safe}</b> ({f_label}) — <b>OVR {card['ovr']}</b>"
-            if existing is None:
+            if new_qty == 1:
                 line += "  <i>[ NEW! ]</i>"
             elif new_qty > 1:
                 line += "  <i>[ +1 DUP ]</i>"
             card_lines.append(line)
             cards_obtained += 1
-        # Quest progress
-        await increment_quest_progress(user_id, "cards_obtained", cards_obtained)
-        total = await count_user_cards(user_id)
+        # Fetch updated vault count, quest progress, and remaining inventory in parallel
+        _, total, raw_inv_now = await asyncio.gather(
+            increment_quest_progress(user_id, "cards_obtained", cards_obtained),
+            count_user_cards(user_id),
+            _get_raw_inv(user_id),
+        )
         sport_name = SPORT_LABEL[sport]
         text = (
             f"◈ <b>{tier.title()} {sport_name} Pack Opened!</b> ◈\n"
@@ -383,7 +395,6 @@ async def cb_inv_open(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "\n────────────────────────────\n"
             f"› <b>ᴠᴀᴜʟᴛ</b> : <b>{total}</b> Total Cards in Binder"
         )
-        raw_inv_now = await _get_raw_inv(user_id)
         rem_of_this = raw_inv_now.get(pack_key, 0)
         nav_buttons = []
         if rem_of_this > 0:
@@ -420,10 +431,10 @@ async def _show_mycards(message_or_query, owner_id: int, viewer_id: int,
                         sport_filter, page: int, edit: bool,
                         is_dm: bool = False, context=None):
     from database import get_user_cards
-    cards = await get_user_cards(owner_id, sport_filter=sport_filter)
-
-    # Determine sort from persistent user preference
-    crit, order = await get_user_sort(owner_id)
+    cards, (crit, order) = await asyncio.gather(
+        get_user_cards(owner_id, sport_filter=sport_filter, include_images=False),
+        get_user_sort(owner_id),
+    )
     cards = _sort_cards(cards, crit, order)
 
     page_size  = CARDS_PER_PAGE_DM if is_dm else CARDS_PER_PAGE
@@ -706,8 +717,10 @@ async def handle_sort(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def _get_collections_text(owner_id: int) -> str:
     from database import get_user_cards, get_catalog_totals
-    all_cards = await get_user_cards(owner_id)
-    cat_totals = await get_catalog_totals()
+    all_cards, cat_totals = await asyncio.gather(
+        get_user_cards(owner_id, include_images=False),
+        get_catalog_totals(),
+    )
     cat_fmt_rarity = cat_totals.get("by_format_rarity", {})
     cat_fmt_total  = cat_totals.get("by_format", {})
     cat_grand      = cat_totals.get("grand_total", 0)
@@ -1248,14 +1261,12 @@ async def cb_vc_fav(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if lock.locked():
         await query.answer("⏳ Please wait a moment...", show_alert=False); return
     async with lock:
-        from database import set_fav_card, get_user_cards
-        cards = await get_user_cards(user_id)
+        from database import set_fav_card, get_user_cards_for_player
         if ed_id != "base":
-            card = next((c for c in cards if c.get("edition_id") == ed_id), None)
+            cards = await get_user_cards_for_player(user_id, edition_id=ed_id)
         else:
-            card = next((c for c in cards if c["player_id"] == player_id and c["format"] == fmt and not c.get("edition_id")), None)
-            if not card:
-                card = next((c for c in cards if c["player_id"] == player_id and c["format"] == fmt), None)
+            cards = await get_user_cards_for_player(user_id, player_id=player_id, fmt=fmt)
+        card = _find_matching_card(cards, player_id, fmt, ed_id)
         if not card or card["quantity"] < 1:
             await query.answer("❌ You no longer own this card.", show_alert=True); return
         await set_fav_card(user_id, card["player_id"], card["format"], None if ed_id == "base" else ed_id)
@@ -1297,15 +1308,13 @@ async def cb_vc_unfav(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if lock.locked():
         await query.answer("⏳ Please wait a moment...", show_alert=False); return
     async with lock:
-        from database import clear_fav_card, get_user_cards
+        from database import clear_fav_card, get_user_cards_for_player
         await clear_fav_card(user_id)
-        cards = await get_user_cards(user_id)
         if ed_id != "base":
-            card = next((c for c in cards if c.get("edition_id") == ed_id), None)
+            cards = await get_user_cards_for_player(user_id, edition_id=ed_id)
         else:
-            card = next((c for c in cards if c["player_id"] == player_id and c["format"] == fmt and not c.get("edition_id")), None)
-            if not card:
-                card = next((c for c in cards if c["player_id"] == player_id and c["format"] == fmt), None)
+            cards = await get_user_cards_for_player(user_id, player_id=player_id, fmt=fmt)
+        card = _find_matching_card(cards, player_id, fmt, ed_id)
         await query.answer("💔 Removed from favorites.", show_alert=True)
         if card:
             bot_username = context.bot.username if context and context.bot else ""
@@ -1326,11 +1335,12 @@ async def cb_vc_sell(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if str(user_id) != owner_id:
             await safe_answer_unauthorized(query, "⛔ Not your menu."); return
 
-    from database import get_user_cards, get_fav_card
-    cards = await get_user_cards(user_id)
-    card = next((c for c in cards if c["player_id"] == player_id and c["format"] == fmt and not c.get("edition_id")), None)
-    if not card:
-        card = next((c for c in cards if c["player_id"] == player_id and c["format"] == fmt), None)
+    from database import get_user_cards_for_player, get_fav_card
+    cards, fav = await asyncio.gather(
+        get_user_cards_for_player(user_id, player_id=player_id, fmt=fmt, include_images=False),
+        get_fav_card(user_id),
+    )
+    card = _find_matching_card(cards, player_id, fmt)
     if not card:
         if query.message and query.message.photo:
             await query.answer(); await query.edit_message_caption(caption="❌ Card not found."); return
@@ -1340,7 +1350,6 @@ async def cb_vc_sell(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("✨ Special Edition cards cannot be sold!", show_alert=True)
         return
     # Check fav BEFORE answering (query can only be answered once)
-    fav = await get_fav_card(user_id)
     is_fav = fav and fav.get("player_id") == player_id and fav.get("format") == fmt
     if is_fav and card["quantity"] <= 1:
         await query.answer(
@@ -1475,27 +1484,30 @@ async def handle_trade_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
     from database import get_user_active_trade, get_user_cards
 
     # Check if either user already has an active trade
-    my_trade = await get_user_active_trade(user.id)
+    my_trade, their_trade = await asyncio.gather(
+        get_user_active_trade(user.id),
+        get_user_active_trade(target.id),
+    )
     if my_trade:
         await msg.reply_text("❌ You already have an active trade. Cancel it first or wait for it to expire (5 min).")
         return
-    their_trade = await get_user_active_trade(target.id)
     if their_trade:
         await msg.reply_text(f"❌ {esc(target.first_name)} already has an active trade.")
         return
-    # Check target has cards (excluding Mythical/Edition cards)
-    target_cards = await get_user_cards(target.id)
+    # Fetch both binders & sort preference concurrently without unused image payloads
+    target_cards, my_cards, (crit, order) = await asyncio.gather(
+        get_user_cards(target.id, include_images=False),
+        get_user_cards(user.id, include_images=False),
+        get_user_sort(user.id),
+    )
     target_cards = [c for c in target_cards if c.get("rarity") != "mythical" and not c.get("edition_id")]
     if not target_cards:
         await msg.reply_text(f"❌ {esc(target.first_name)} has no cards to trade.")
         return
-    # Show initiator's cards to pick from (excluding Mythical/Edition cards)
-    my_cards = await get_user_cards(user.id)
     my_cards = [c for c in my_cards if c.get("rarity") != "mythical" and not c.get("edition_id")]
     if not my_cards:
         await msg.reply_text("❌ You have no cards to offer in a trade.")
         return
-    crit, order = await get_user_sort(user.id)
     my_cards = _sort_cards(my_cards, crit, order)
     # Show card picker for initiator (paginated, page 0)
     await _show_trade_picker(msg, user.id, target.id, target.first_name, my_cards, page=0, edit=False)
@@ -1547,12 +1559,13 @@ async def cb_tr_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("⏳ Please wait a moment between page turns.", show_alert=False)
         return
     await query.answer()
-    from database import get_user_cards, get_db
-    db = get_db()
+    from database import get_user_cards
     target_id_int = int(target_id)
-    cards = await get_user_cards(int(initiator_id))
+    cards, (crit, order) = await asyncio.gather(
+        get_user_cards(int(initiator_id), include_images=False),
+        get_user_sort(int(initiator_id)),
+    )
     cards = [c for c in cards if c.get("rarity") != "mythical" and not c.get("edition_id")]
-    crit, order = await get_user_sort(int(initiator_id))
     cards = _sort_cards(cards, crit, order)
     await _show_trade_picker(query, int(initiator_id), target_id_int, f"User {target_id}", cards, int(page_str), edit=True)
 
@@ -1570,20 +1583,22 @@ async def cb_tr_offer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if lock.locked():
         await query.answer("⏳ Please wait a moment...", show_alert=False); return
     async with lock:
-        from database import get_user_cards, get_user_active_trade, create_trade, get_fav_card
-        # Re-check active trade
-        my_trade = await get_user_active_trade(int(initiator_id))
+        from database import get_user_cards, get_user_cards_for_player, get_user_active_trade, create_trade, get_fav_card
+        # Re-check active trade & live offered card ownership concurrently
+        my_trade, cards, fav = await asyncio.gather(
+            get_user_active_trade(int(initiator_id)),
+            get_user_cards_for_player(int(initiator_id), player_id=player_id, fmt=fmt, include_images=False),
+            get_fav_card(int(initiator_id)),
+        )
         if my_trade:
             await query.answer("❌ You already have an active trade.", show_alert=True); return
-        cards = await get_user_cards(int(initiator_id))
-        offered = next((c for c in cards if c["player_id"] == player_id and c["format"] == fmt), None)
+        offered = _find_matching_card(cards, player_id, fmt)
         if not offered:
             await query.answer("❌ Card not in your collection.", show_alert=True); return
         if offered.get("rarity") == "mythical" or offered.get("edition_id"):
             await query.answer("✨ Special Edition cards cannot be traded.", show_alert=True)
             return
         # Fav protection — check BEFORE answering
-        fav = await get_fav_card(int(initiator_id))
         is_fav = fav and fav.get("player_id") == player_id and fav.get("format") == fmt
         if is_fav and offered["quantity"] <= 1:
             await query.answer(
@@ -1593,7 +1608,7 @@ async def cb_tr_offer(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await query.answer()  # safe to answer now
         # Check target has cards of same rarity
-        target_cards = await get_user_cards(int(target_id))
+        target_cards = await get_user_cards(int(target_id), include_images=False)
         matching_rarity = [c for c in target_cards if c["rarity"] == offered["rarity"] and c.get("rarity") != "mythical" and not c.get("edition_id")]
         if not matching_rarity:
             await query.edit_message_text(
@@ -1688,9 +1703,11 @@ async def cb_tr_tpage(update: Update, context: ContextTypes.DEFAULT_TYPE):
         from database import get_db
         await get_db().active_trades.delete_one({"trade_id": trade_id})
         await query.answer("❌ Trade expired (5 min timeout).", show_alert=True); return
-    target_cards = await get_user_cards(int(target_id))
+    target_cards, (crit, order) = await asyncio.gather(
+        get_user_cards(int(target_id), include_images=False),
+        get_user_sort(int(target_id)),
+    )
     matching_rarity = [c for c in target_cards if c["rarity"] == trade["offered_rarity"] and c.get("rarity") != "mythical" and not c.get("edition_id")]
-    crit, order = await get_user_sort(int(target_id))
     matching_rarity = _sort_cards(matching_rarity, crit, order)
     r_emoji = RARITY_EMOJI.get(trade["offered_rarity"], "⚪")
     f_label = FORMAT_LABEL.get(trade.get("offered_format", ""), trade.get("offered_format", ""))
@@ -1717,8 +1734,12 @@ async def cb_tr_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if lock.locked():
         await query.answer("⏳ Please wait a moment...", show_alert=False); return
     async with lock:
-        from database import get_trade, update_trade, get_user_cards, get_fav_card
-        trade = await get_trade(trade_id)
+        from database import get_trade, update_trade, get_user_cards_for_player, get_fav_card
+        trade, target_cards, fav = await asyncio.gather(
+            get_trade(trade_id),
+            get_user_cards_for_player(int(target_id), player_id=player_id, fmt=fmt, include_images=False),
+            get_fav_card(int(target_id)),
+        )
         if not trade or trade["status"] != "awaiting_target_pick":
             await query.answer("❌ This trade has expired or been cancelled.", show_alert=True); return
         # Check expiry
@@ -1726,16 +1747,14 @@ async def cb_tr_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
             from database import cancel_trade
             await cancel_trade(trade_id)
             await query.answer("❌ Trade expired (5 min timeout).", show_alert=True); return
-        # Verify target still has the card
-        target_cards = await get_user_cards(int(target_id))
-        their_card = next((c for c in target_cards if c["player_id"] == player_id and c["format"] == fmt), None)
+        # Verify target still has the card (live DB check)
+        their_card = _find_matching_card(target_cards, player_id, fmt)
         if not their_card:
             await query.answer("❌ You no longer have that card.", show_alert=True); return
         if their_card.get("rarity") == "mythical" or their_card.get("edition_id"):
             await query.answer("✨ Special Edition cards cannot be traded.", show_alert=True)
             return
         # Fav protection — check BEFORE answering silently
-        fav = await get_fav_card(int(target_id))
         is_fav = fav and fav.get("player_id") == player_id and fav.get("format") == fmt
         if is_fav and their_card["quantity"] <= 1:
             await query.answer(
@@ -1786,7 +1805,7 @@ async def cb_tr_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("⏳ Please wait a moment...", show_alert=False); return
     async with lock:
         await query.answer()
-        from database import get_trade, update_trade, get_user_cards, remove_card_from_user, add_card_to_user, increment_quest_progress, get_db
+        from database import get_trade, update_trade, get_user_cards_for_player, remove_card_from_user, add_card_to_user, increment_quest_progress, get_db
         # ── ATOMIC STATUS LOCK: claim the trade before doing any card operations ──
         # This prevents any double-execution even in edge-case race conditions.
         db = get_db()
@@ -1802,17 +1821,19 @@ async def cb_tr_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if time.time() - trade["created_at"] > 300:
             await db.active_trades.update_one({"trade_id": trade_id}, {"$set": {"status": "expired"}})
             await query.edit_message_text("❌ Trade expired (5 min timeout)."); return
-        # Verify both parties still have the cards
+        # Verify both parties still have the cards (targeted live DB checks in parallel)
         init_id  = trade["initiator_id"]
         tgt_id   = trade["target_id"]
         off_pid  = trade["offered_player_id"]
         off_fmt  = trade["offered_format"]
         req_pid  = trade["requested_player_id"]
         req_fmt  = trade["requested_format"]
-        init_cards = await get_user_cards(init_id)
-        tgt_cards  = await get_user_cards(tgt_id)
-        init_has = next((c for c in init_cards if c["player_id"] == off_pid and c["format"] == off_fmt), None)
-        tgt_has  = next((c for c in tgt_cards  if c["player_id"] == req_pid and c["format"] == req_fmt), None)
+        init_cards, tgt_cards = await asyncio.gather(
+            get_user_cards_for_player(init_id, player_id=off_pid, fmt=off_fmt, include_images=False),
+            get_user_cards_for_player(tgt_id, player_id=req_pid, fmt=req_fmt, include_images=False),
+        )
+        init_has = _find_matching_card(init_cards, off_pid, off_fmt)
+        tgt_has  = _find_matching_card(tgt_cards, req_pid, req_fmt)
         if not init_has or not tgt_has:
             from database import get_db
             await get_db().active_trades.delete_one({"trade_id": trade_id})
@@ -2080,13 +2101,14 @@ async def handle_multi_sell(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("❌ No valid card numbers provided.")
         return
 
-    # Fetch current cards (using active user sort order)
+    # Fetch current cards (using active user sort order) without unused images
     from database import get_user_cards, get_fav_card
-    crit, order = await get_user_sort(user.id)
-    all_cards = await get_user_cards(user.id, sport_filter=None)
+    (crit, order), all_cards, fav = await asyncio.gather(
+        get_user_sort(user.id),
+        get_user_cards(user.id, sport_filter=None, include_images=False),
+        get_fav_card(user.id),
+    )
     all_cards = _sort_cards(all_cards, crit, order)
-
-    fav = await get_fav_card(user.id)
     fav_key = (fav.get("player_id"), fav.get("format")) if fav else (None, None)
 
     total_coins = 0
@@ -2221,12 +2243,13 @@ async def cb_msell_ok(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     lock = _get_lock(user_id)
     async with lock:
-        # Re-fetch cards to ensure snapshot is fully accurate
-        crit, order = await get_user_sort(user_id)
-        all_cards = await get_user_cards(user_id, sport_filter=None)
+        # Re-fetch live cards from DB (bypass cache) to ensure snapshot is fully accurate
+        (crit, order), all_cards, fav = await asyncio.gather(
+            get_user_sort(user_id),
+            get_user_cards(user_id, sport_filter=None, include_images=False, use_cache=False),
+            get_fav_card(user_id),
+        )
         all_cards = _sort_cards(all_cards, crit, order)
-
-        fav = await get_fav_card(user_id)
         fav_key = (fav.get("player_id"), fav.get("format")) if fav else (None, None)
 
         total_coins = 0
@@ -2375,9 +2398,11 @@ async def handle_offer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(msg, parse_mode="Markdown")
         return
 
-    # Calculate user's eligible cards
-    all_cards = await get_user_cards(user.id)
-    fav = await validate_fav_card(user.id)
+    # Calculate user's eligible cards without unused image payloads
+    all_cards, fav = await asyncio.gather(
+        get_user_cards(user.id, include_images=False),
+        validate_fav_card(user.id),
+    )
     total_eligible = 0
     for c in all_cards:
         if c.get("rarity") != req_rarity or c.get("edition_id"):
@@ -2536,8 +2561,10 @@ async def cb_offer_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         req_rarity = offer.get("submit_rarity", "legend").lower()
         req_count = offer.get("submit_count", 20)
 
-        all_cards = await get_user_cards(user_id)
-        fav = await validate_fav_card(user_id)
+        all_cards, fav = await asyncio.gather(
+            get_user_cards(user_id, include_images=False, use_cache=False),
+            validate_fav_card(user_id),
+        )
 
         # Select cards to sacrifice (duplicates first, protecting fav)
         eligible = []
