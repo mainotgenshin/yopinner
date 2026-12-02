@@ -125,11 +125,16 @@ async def init_db():
 
 def evict_player_cache(player_id: Optional[str] = None):
     """Evict a single player from cache if player_id is provided, otherwise full clear."""
-    global _player_cache
+    global _player_cache, _card_player_meta_cache_time
     if player_id:
         _player_cache.pop(player_id, None)
+        _card_player_meta_cache.pop(player_id, None)
+        invalidate_user_cards_cache(None)
     else:
         _player_cache.clear()
+        _card_player_meta_cache.clear()
+        _card_player_meta_cache_time = 0.0
+        invalidate_user_cards_cache(None)
         logger.info("Player cache cleared manually.")
 
 def clear_player_cache():
@@ -764,6 +769,10 @@ async def add_pack_to_all_users(pack_type: str) -> int:
 
 # ── User Cards Collection ────────────────────────────────────────────────────
 
+_USER_CARD_META_PROJ = {
+    "player_id": 1, "name": 1, "cards": 1, "sport": 1, "ovr": 1, "rarity": 1
+}
+
 _USER_CARD_PLAYER_PROJ = {
     "player_id": 1, "name": 1, "cards": 1, "sport": 1, "ovr": 1, "rarity": 1,
     "ipl_image_url": 1, "odi_image_url": 1, "test_image_url": 1, "fifa_image_url": 1,
@@ -771,6 +780,50 @@ _USER_CARD_PLAYER_PROJ = {
     "ipl_image_file_id": 1, "odi_image_file_id": 1, "fifa_image_file_id": 1,
     "pkl_image_file_id": 1, "image_file_id": 1
 }
+
+# Lightweight in-memory cache of player card metadata (excludes image URLs/file_ids)
+_card_player_meta_cache: Dict[str, Dict[str, Any]] = {}
+_card_player_meta_cache_time: float = 0.0
+_CARD_META_CACHE_TTL: float = 3600.0
+
+# Short-lived per-user hydrated binder cache for rapid pagination/tab switching
+_user_cards_cache: Dict[tuple, tuple] = {}
+_USER_CARDS_CACHE_TTL: float = 45.0
+_USER_CARDS_CACHE_MAX: int = 250
+
+
+def invalidate_user_cards_cache(user_id: Optional[int] = None) -> None:
+    """Clear cached binder for a specific user (after card mutations) or all users."""
+    if user_id is None:
+        _user_cards_cache.clear()
+    else:
+        _user_cards_cache.pop((user_id, False), None)
+        _user_cards_cache.pop((user_id, True), None)
+
+
+async def _fetch_players_for_user_cards(player_ids: list, include_images: bool = True) -> dict:
+    """Fetch player docs for user card hydration; uses RAM metadata cache when images aren't needed."""
+    if not player_ids:
+        return {}
+    db = get_db()
+    if not include_images:
+        global _card_player_meta_cache_time
+        now = time.time()
+        if _card_player_meta_cache and (now - _card_player_meta_cache_time) >= _CARD_META_CACHE_TTL:
+            _card_player_meta_cache.clear()
+            _card_player_meta_cache_time = 0.0
+
+        missing = [pid for pid in player_ids if pid not in _card_player_meta_cache]
+        if missing:
+            docs = await db.players.find({"player_id": {"$in": missing}}, _USER_CARD_META_PROJ).batch_size(2000).to_list(None)
+            if not _card_player_meta_cache:
+                _card_player_meta_cache_time = now
+            for doc in docs:
+                _card_player_meta_cache[doc["player_id"]] = doc
+        return {pid: _card_player_meta_cache[pid] for pid in player_ids if pid in _card_player_meta_cache}
+
+    player_docs = await db.players.find({"player_id": {"$in": player_ids}}, _USER_CARD_PLAYER_PROJ).batch_size(2000).to_list(None)
+    return {p["player_id"]: p for p in player_docs}
 
 
 def _resolve_target_sport(sport_filter: str) -> str:
@@ -791,6 +844,8 @@ def _hydrate_user_cards(
     cards: list,
     players_by_id: dict,
     sport_filter: Optional[str] = None,
+    include_images: bool = True,
+    return_with_sport: bool = False,
 ) -> list:
     """Hydrate raw user_cards documents with player metadata and apply optional sport filtering."""
     target_sport = (
@@ -809,7 +864,7 @@ def _hydrate_user_cards(
                 card_sport = _resolve_target_sport(fmt) if fmt in ("ipl", "odi", "test", "fifa", "pkl", "wwe") else "cricket"
                 if target_sport and card_sport != target_sport:
                     continue
-                result.append({
+                entry = {
                     "user_id":   user_id,
                     "player_id": pid,
                     "format":    fmt,
@@ -817,10 +872,11 @@ def _hydrate_user_cards(
                     "name":      card.get("name", "Special Edition"),
                     "rarity":    "mythical",
                     "ovr":       card.get("ovr", 90),
-                    "image":     card.get("image", ""),
+                    "image":     card.get("image", "") if include_images else "",
                     "edition":   card.get("edition", "Special Edition"),
                     "edition_id": card.get("edition_id"),
-                })
+                }
+                result.append((entry, card_sport) if return_with_sport else entry)
             continue
 
         # Determine canonical sport for this card from format first, then player doc
@@ -839,12 +895,12 @@ def _hydrate_user_cards(
         if is_edition:
             rarity = "mythical"
             ovr = card.get("ovr") or card_data.get("ovr") or p.get("ovr") or 90
-            image = card.get("image") or card.get("image_url") or _get_card_image(p, fmt)
+            image = (card.get("image") or card.get("image_url") or _get_card_image(p, fmt)) if include_images else ""
             name = card.get("name") or p.get("name", "Unknown")
         else:
             rarity = card_data.get("rarity") or p.get("rarity") or "common"
             ovr = card_data.get("ovr") or p.get("ovr") or 70
-            image = _get_card_image(p, fmt)
+            image = _get_card_image(p, fmt) if include_images else ""
             name = p.get("name", "Unknown")
 
         entry = {
@@ -860,41 +916,86 @@ def _hydrate_user_cards(
         if is_edition:
             entry["edition"] = card.get("edition", "Special Edition")
             entry["edition_id"] = card.get("edition_id")
-        result.append(entry)
+        result.append((entry, card_sport) if return_with_sport else entry)
     return result
 
 
-async def get_user_cards(user_id: int, sport_filter: str = None) -> list:
+async def get_user_cards(
+    user_id: int,
+    sport_filter: str = None,
+    include_images: bool = True,
+    use_cache: bool = True,
+) -> list:
     """
     Returns list of card dicts with player info attached.
     Each entry: {user_id, player_id, format, quantity, name, rarity, ovr, image}
-    sport_filter: 'cricket' | 'football' | 'wwe' | None (all)
+    sport_filter: 'cricket' | 'football' | 'wwe' | 'kabaddi' | None (all)
 
-    Uses a single batch $in query for all players instead of N individual
-    get_player() calls — dramatically reduces DB round-trips for large collections.
+    Pass `include_images=False` for text-only menus (/mycards, /collections, /trade_card,
+    /multi_sell, /offer) to skip downloading image URLs/file_ids and read static player
+    metadata from RAM cache.
     """
+    target_sport = (
+        _resolve_target_sport(sport_filter)
+        if sport_filter and str(sport_filter).lower() != "all"
+        else None
+    )
+    cache_key = (user_id, bool(include_images))
+    now = time.time()
+
+    if use_cache and cache_key in _user_cards_cache:
+        cached_pairs, ts = _user_cards_cache[cache_key]
+        if (now - ts) < _USER_CARDS_CACHE_TTL:
+            return [
+                dict(entry)
+                for entry, card_sport in cached_pairs
+                if not target_sport or card_sport == target_sport
+            ]
+        _user_cards_cache.pop(cache_key, None)
+
     db = get_db()
+    # When caching is enabled, fetch all user_cards once (in a single batch) so subsequent
+    # sport-tab switches hit RAM cache with 0 DB round-trips.
     query: dict = {"user_id": user_id}
-    if sport_filter and str(sport_filter).lower() != "all":
-        sf = str(sport_filter).lower()
-        if sf in ("cricket", "ipl", "odi", "test"):
+    if not use_cache and target_sport:
+        if target_sport == "cricket":
             query["format"] = {"$in": ["ipl", "odi", "test"]}
-        elif sf in ("football", "fifa"):
+        elif target_sport == "football":
             query["format"] = "fifa"
-        elif sf in ("kabaddi", "pkl"):
+        elif target_sport == "kabaddi":
             query["format"] = "pkl"
-        elif sf == "wwe":
+        elif target_sport == "wwe":
             query["format"] = "wwe"
 
-    cards = await db.user_cards.find(query).to_list(None)
+    cards = await db.user_cards.find(query).batch_size(2000).to_list(None)
     if not cards:
+        if use_cache:
+            if len(_user_cards_cache) >= _USER_CARDS_CACHE_MAX:
+                _user_cards_cache.pop(next(iter(_user_cards_cache)), None)
+            _user_cards_cache[cache_key] = ([], now)
         return []
 
-    # Batch-fetch all referenced players in ONE query with trimmed projection (60% lighter network payload)
     player_ids = list({c["player_id"] for c in cards})
-    player_docs = await db.players.find({"player_id": {"$in": player_ids}}, _USER_CARD_PLAYER_PROJ).to_list(None)
-    players_by_id = {p["player_id"]: p for p in player_docs}
-    return _hydrate_user_cards(user_id, cards, players_by_id, sport_filter=sport_filter)
+    players_by_id = await _fetch_players_for_user_cards(player_ids, include_images=include_images)
+
+    if use_cache:
+        all_pairs = _hydrate_user_cards(
+            user_id, cards, players_by_id,
+            sport_filter=None, include_images=include_images, return_with_sport=True,
+        )
+        if len(_user_cards_cache) >= _USER_CARDS_CACHE_MAX:
+            _user_cards_cache.pop(next(iter(_user_cards_cache)), None)
+        _user_cards_cache[cache_key] = (all_pairs, now)
+        return [
+            dict(entry)
+            for entry, card_sport in all_pairs
+            if not target_sport or card_sport == target_sport
+        ]
+
+    return _hydrate_user_cards(
+        user_id, cards, players_by_id,
+        sport_filter=sport_filter, include_images=include_images,
+    )
 
 
 async def search_user_cards_by_name(user_id: int, name_query: str) -> list:
@@ -905,7 +1006,7 @@ async def search_user_cards_by_name(user_id: int, name_query: str) -> list:
     """
     db = get_db()
     regex = re.compile(re.escape(name_query), re.IGNORECASE)
-    player_docs = await db.players.find({"name": regex}, _USER_CARD_PLAYER_PROJ).to_list(None)
+    player_docs = await db.players.find({"name": regex}, _USER_CARD_PLAYER_PROJ).batch_size(2000).to_list(None)
     players_by_id = {p["player_id"]: p for p in player_docs}
     matched_pids = list(players_by_id.keys())
 
@@ -917,13 +1018,13 @@ async def search_user_cards_by_name(user_id: int, name_query: str) -> list:
     else:
         card_query = {"user_id": user_id, "name": regex}
 
-    cards = await db.user_cards.find(card_query).to_list(None)
+    cards = await db.user_cards.find(card_query).batch_size(2000).to_list(None)
     if not cards:
         return []
 
     missing_pids = list({c["player_id"] for c in cards if c.get("player_id") and c["player_id"] not in players_by_id})
     if missing_pids:
-        extra_docs = await db.players.find({"player_id": {"$in": missing_pids}}, _USER_CARD_PLAYER_PROJ).to_list(None)
+        extra_docs = await db.players.find({"player_id": {"$in": missing_pids}}, _USER_CARD_PLAYER_PROJ).batch_size(2000).to_list(None)
         for doc in extra_docs:
             players_by_id[doc["player_id"]] = doc
 
@@ -935,8 +1036,9 @@ async def get_user_cards_for_player(
     player_id: Optional[str] = None,
     fmt: Optional[str] = None,
     edition_id: Optional[str] = None,
+    include_images: bool = True,
 ) -> list:
-    """Targeted lookup of a user's owned card(s) for a specific player_id / format / edition_id."""
+    """Targeted live lookup of a user's owned card(s) for a specific player_id / format / edition_id."""
     db = get_db()
     query: dict = {"user_id": user_id}
     if edition_id and edition_id != "base":
@@ -952,12 +1054,9 @@ async def get_user_cards_for_player(
         return []
 
     pids = list({c["player_id"] for c in cards if c.get("player_id")})
-    players_by_id = {}
-    if pids:
-        player_docs = await db.players.find({"player_id": {"$in": pids}}, _USER_CARD_PLAYER_PROJ).to_list(None)
-        players_by_id = {p["player_id"]: p for p in player_docs}
+    players_by_id = await _fetch_players_for_user_cards(pids, include_images=include_images)
 
-    return _hydrate_user_cards(user_id, cards, players_by_id)
+    return _hydrate_user_cards(user_id, cards, players_by_id, include_images=include_images)
 
 def _get_card_image(player_doc: dict, fmt: str) -> Optional[str]:
     """Get best available image for a player-format card.
@@ -1043,6 +1142,7 @@ async def add_card_to_user(user_id: int, player_id: str, fmt: str, quantity: int
         upsert=True,
         return_document=True
     )
+    invalidate_user_cards_cache(user_id)
     return result["quantity"]
 
 async def remove_card_from_user(user_id: int, player_id: str, fmt: str, quantity: int = 1) -> int:
@@ -1060,7 +1160,9 @@ async def remove_card_from_user(user_id: int, player_id: str, fmt: str, quantity
 
     if new_qty <= 0:
         await db.user_cards.delete_one({"user_id": user_id, "player_id": player_id, "format": fmt, "edition_id": {"$exists": False}})
+        invalidate_user_cards_cache(user_id)
         return 0
+    invalidate_user_cards_cache(user_id)
     return new_qty
 
 async def count_user_cards(user_id: int) -> int:
@@ -1323,6 +1425,7 @@ async def purge_card_from_all_users(player_id: str, fmt: str) -> int:
         "format": fmt,
         "edition_id": {"$exists": False}
     })
+    invalidate_user_cards_cache(None)
     return res.deleted_count
 
 # ── Card Pack Drawing ─────────────────────────────────────────────────────────
@@ -1386,11 +1489,16 @@ async def _build_card_pool(sport: str) -> list:
 
 def _invalidate_card_pool_cache():
     """Call after /add_card or /update_card to refresh pool."""
-    global _catalog_totals_cache, _catalog_totals_time
+    global _catalog_totals_cache, _catalog_totals_time, _card_player_meta_cache_time, _editions_cache_time
     _card_pool_cache.clear()
     _card_pool_cache_time.clear()
     _catalog_totals_cache = {}
     _catalog_totals_time = 0.0
+    _card_player_meta_cache.clear()
+    _card_player_meta_cache_time = 0.0
+    _editions_cache.clear()
+    _editions_cache_time = 0.0
+    invalidate_user_cards_cache(None)
 
 _catalog_totals_cache: dict = {}
 _catalog_totals_time: float = 0.0
@@ -2302,8 +2410,14 @@ async def save_user_card_sort(user_id: int, crit: str, order: str) -> None:
 # Special Edition (✨ Mythical) Cards & Catalog
 # ═══════════════════════════════════════════════════════════════════════════
 
+_editions_cache: list = []
+_editions_cache_time: float = 0.0
+_EDITIONS_CACHE_TTL: float = 600.0
+
+
 async def add_edition_card(data: dict) -> str:
     """Adds or updates a special edition card definition in db.edition_cards."""
+    global _editions_cache_time
     db = get_db()
     edition_id = data.get("edition_id")
     if not edition_id:
@@ -2318,12 +2432,18 @@ async def add_edition_card(data: dict) -> str:
         {"$set": data},
         upsert=True
     )
+    _editions_cache.clear()
+    _editions_cache_time = 0.0
     return edition_id
 
 async def delete_edition_card(edition_id: str) -> bool:
     """Deletes an edition card definition from db.edition_cards."""
+    global _editions_cache_time
     db = get_db()
     res = await db.edition_cards.delete_one({"edition_id": edition_id})
+    if res.deleted_count > 0:
+        _editions_cache.clear()
+        _editions_cache_time = 0.0
     return res.deleted_count > 0
 
 async def get_edition_card(edition_id: str) -> Optional[dict]:
@@ -2334,12 +2454,18 @@ async def get_edition_card(edition_id: str) -> Optional[dict]:
     return doc
 
 async def get_all_editions() -> list:
+    global _editions_cache, _editions_cache_time
+    now = time.time()
+    if _editions_cache and (now - _editions_cache_time) < _EDITIONS_CACHE_TTL:
+        return [dict(d) for d in _editions_cache]
     db = get_db()
     cursor = db.edition_cards.find({})
     docs = await cursor.to_list(1000)
     for d in docs:
         d.pop("_id", None)
-    return docs
+    _editions_cache = docs
+    _editions_cache_time = now
+    return [dict(d) for d in docs]
 
 async def add_edition_card_to_user(user_id: int, edition_id: str) -> tuple[bool, str]:
     """
@@ -2377,12 +2503,15 @@ async def add_edition_card_to_user(user_id: int, edition_id: str) -> tuple[bool,
         {"$set": card_doc},
         upsert=True
     )
+    invalidate_user_cards_cache(user_id)
     return True, f"Successfully granted ✨ {ed['player_name']} ({ed['edition']})!"
 
 async def remove_edition_card_from_user(user_id: int, edition_id: str) -> bool:
     """Removes an edition card from user."""
     db = get_db()
     res = await db.user_cards.delete_one({"user_id": user_id, "edition_id": edition_id})
+    if res.deleted_count > 0:
+        invalidate_user_cards_cache(user_id)
     return res.deleted_count > 0
 
 async def get_active_offer() -> Optional[dict]:
