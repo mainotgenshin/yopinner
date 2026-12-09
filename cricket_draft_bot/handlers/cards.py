@@ -50,8 +50,8 @@ PACK_EMOJI   = {"basic": "🟦", "premium": "🟣", "elite": "🟡"}
 SPORT_EMOJI  = {"cricket": "🏏", "football": "⚽", "wwe": "🤼", "kabaddi": "🤸"}
 SPORT_LABEL  = {"cricket": "Cricket", "football": "FIFA", "wwe": "WWE Men", "kabaddi": "PKL"}
 FORMAT_LABEL = {"ipl": "IPL", "odi": "ODI", "test": "Test", "wwe": "WWE", "fifa": "FIFA", "pkl": "PKL"}
-PACK_PRICES  = {"basic": 150, "premium": 400, "elite": 1000}
-SELL_VALUES  = {"common": 50, "rare": 85, "epic": 230, "legend": 500}
+PACK_PRICES  = {"basic": 250, "premium": 400, "elite": 1000}
+SELL_VALUES  = {"common": 40, "rare": 85, "epic": 230, "legend": 500}
 PACK_ODDS_TEXT = {
     "basic":   "60% Common | 35% Rare | 5% Epic | 0% Legend",
     "premium": "25% Common | 51% Rare | 22% Epic | 2% Legend",
