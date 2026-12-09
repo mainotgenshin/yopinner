@@ -126,6 +126,8 @@ async def init_db():
 def evict_player_cache(player_id: Optional[str] = None):
     """Evict a single player from cache if player_id is provided, otherwise full clear."""
     global _player_cache, _card_player_meta_cache_time
+    _mode_pool_cache.clear()
+    _mode_pool_cache_time.clear()
     if player_id:
         _player_cache.pop(player_id, None)
         _card_player_meta_cache.pop(player_id, None)
