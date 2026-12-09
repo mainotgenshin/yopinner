@@ -277,6 +277,13 @@ async def handle_draft_callback(update: Update, context: ContextTypes.DEFAULT_TY
             logger.error(f"Match not found: {match_id}")
             await safe_answer("⚠️ Match ended or expired (Admin reset or maintenance).", alert=True)
             return
+
+        if getattr(match, "state", "DRAFTING") != "DRAFTING":
+            if match.state == "FINISHED":
+                await safe_answer("⚠️ This match has already finished.", alert=True)
+            else:
+                await safe_answer("⏳ Drafting is complete! Use 🚀 READY on the latest board.", alert=True)
+            return
             
         # Check turn — cast both to int to guard against str/int type mismatch from MongoDB
         user_id = int(query.from_user.id) if query and getattr(query, 'from_user', None) else 0
