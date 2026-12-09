@@ -579,15 +579,18 @@ async def post_init(application):
                     gc.collect()
 
                 # 3. Auto-simulate stuck READY_CHECK matches (> 5 minutes in ready check)
+                import datetime as _dt
                 import time as _time
                 _now = _time.time()
+                _utc_now = _dt.datetime.utcnow()
                 from database import get_db as _get_db
                 _db = _get_db()
                 ready_cursor = _db.matches.find({
                     "state_data.state": "READY_CHECK",
                     "$or": [
                         {"state_data.draft_completed_at": {"$gt": 0, "$lt": _now - 300}},
-                        {"created_at": {"$lt": _now - 600}}
+                        {"created_at": {"$lt": _now - 600}},
+                        {"last_updated": {"$lt": _utc_now - _dt.timedelta(seconds=600)}}
                     ]
                 })
                 async for rc_doc in ready_cursor:
@@ -596,15 +599,19 @@ async def post_init(application):
                         _log.info(f"Background maintenance loop: triggering auto-simulation for stuck match {rc_mid}")
                         asyncio.create_task(_auto_simulate(application.bot, rc_mid))
 
-                # 4. Auto-sweep matches stuck for > 30 minutes in DRAFTING phase
+                # 4. Auto-sweep matches stale/finished for > 30 minutes
                 stale_cursor = _db.matches.find({
-                    "created_at": {"$lt": _now - 1800},
+                    "$or": [
+                        {"created_at": {"$lt": _now - 1800}},
+                        {"last_updated": {"$lt": _utc_now - _dt.timedelta(seconds=1800)}}
+                    ],
                     "state_data.state": {"$nin": ["READY_CHECK", "SIMULATING"]}
                 })
                 async for stale in stale_cursor:
                     mid     = stale.get("match_id", "")
                     chat_id = stale.get("chat_id")
-                    pin_id  = stale.get("pinned_message_id") or stale.get("board_message_id")
+                    _sd     = stale.get("state_data") or {}
+                    pin_id  = _sd.get("pinned_message_id") or stale.get("pinned_message_id") or stale.get("board_message_id")
                     if mid:
                         try:
                             from game.state import evict_match_cache
@@ -612,11 +619,10 @@ async def post_init(application):
                             _READY_LOCKS.pop(mid, None)
                             evict_match_cache(mid)
                             await _db.matches.delete_one({"match_id": mid})
-                            if chat_id and pin_id:
+                            if chat_id and pin_id and _sd.get("state") != "FINISHED":
                                 try:
-                                    await application.bot.unpin_chat_message(
-                                        chat_id=chat_id, message_id=pin_id
-                                    )
+                                    from handlers.draft import queue_unpin
+                                    queue_unpin(chat_id, pin_id)
                                 except Exception:
                                     pass
                             _log.info(f"Auto-swept stale match {mid} (>30 min old)")
@@ -884,13 +890,10 @@ async def _refresh_draft_ui(bot, match_id: str, delay: float = 0.0):
     _logger = logging.getLogger(__name__)
 
     try:
+        import html as _html
         from game.state import load_match_state, save_match_state as _save
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-        from telegram.helpers import escape_markdown
         from config import POSITIONS_T20, POSITIONS_TEST, POSITIONS_FIFA, POSITIONS_WWE, POSITIONS_PKL
-
-        def _esc(t):
-            return escape_markdown(str(t), version=1)
 
         match = await load_match_state(match_id)
         if not match or match.state != "DRAFTING":
@@ -941,17 +944,19 @@ async def _refresh_draft_ui(bot, match_id: str, delay: float = 0.0):
             if footer_row:
                 keyboard.append(footer_row)
 
+            owner_safe = _html.escape(current_team.owner_name or "Player")
+            pname_safe = _html.escape(p_data.get('name', 'Player'))
             text = (
-                f"🔄 *Bot restarted — resuming your draft!*\n\n"
-                f"✨ ⚔️ {_esc(current_team.owner_name)}'s turn\n"
-                f"Pulled: {_esc(p_data['name'])}\n"
+                f"🔄 <b>Bot restarted — resuming your draft!</b>\n\n"
+                f"✨ ⚔️ <b>{owner_safe}</b>'s turn\n"
+                f"Pulled: <b>{pname_safe}</b>\n"
                 f"Assign a position:"
             )
         else:
             # Waiting-to-draw state — re-show the board with Draw Player button
             from handlers.draft import format_draft_board
             board = format_draft_board(match)
-            text = f"🔄 *Bot restarted — resuming your draft!*\n\n{board}"
+            text = f"🔄 <b>Bot restarted — resuming your draft!</b>\n\n{board}"
             keyboard = [[InlineKeyboardButton("🎲 Draw Player", callback_data=f"draw_{match_id}")]]
 
         reply_markup = InlineKeyboardMarkup(keyboard)
@@ -961,7 +966,7 @@ async def _refresh_draft_ui(bot, match_id: str, delay: float = 0.0):
             chat_id=match.chat_id,
             text=text,
             reply_markup=reply_markup,
-            parse_mode="Markdown"
+            parse_mode="HTML"
         )
         match.draft_message_id = msg.message_id
 
