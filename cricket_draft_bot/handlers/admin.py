@@ -16,6 +16,50 @@ def esc(t):
 
 logger = logging.getLogger(__name__)
 
+
+async def _resolve_or_make_player_id(
+    name: str,
+    prefix: str,
+    sport_filter: str | None = None,
+) -> tuple[dict | None, str]:
+    """
+    Look up an existing player by exact case-insensitive name (scoped to `sport_filter`),
+    or generate a guaranteed collision-free `player_id` with `prefix` (capped safely for
+    Telegram 64-byte callback_data limits).
+    Returns (existing_player_doc_or_None, player_id).
+    """
+    import re as _re
+    from database import get_db, get_player
+
+    db = get_db()
+    exact_rx = _re.compile(f"^{_re.escape(name.strip())}$", _re.IGNORECASE)
+    query: dict = {"name": exact_rx}
+    if sport_filter:
+        sf = sport_filter.lower()
+        if sf == "cricket":
+            query["$or"] = [{"sport": "cricket"}, {"sport": {"$exists": False}}, {"sport": None}]
+        elif sf in ("football", "fifa"):
+            query["sport"] = {"$in": ["football", "fifa"]}
+        elif sf in ("kabaddi", "pkl"):
+            query["sport"] = {"$in": ["kabaddi", "pkl"]}
+        else:
+            query["sport"] = sf
+
+    existing = await db.players.find_one(query)
+    if existing:
+        existing.pop("_id", None)
+        return existing, existing["player_id"]
+
+    slug = _re.sub(r"[^A-Z0-9]+", "_", name.strip().upper()).strip("_") or "PLAYER"
+    base_pid = f"{prefix}{slug[:24]}"
+    candidate = base_pid
+    suffix = 2
+    while await get_player(candidate):
+        sfx = f"_{suffix}"
+        candidate = f"{prefix}{slug[:max(1, 24 - len(sfx))]}{sfx}"
+        suffix += 1
+    return None, candidate
+
 # ── Pending admin disambiguation picks (for /setstats & /update_image*) ──────
 _PENDING_ADMIN_PICKS: dict = {}
 _PENDING_PICK_TTL = 600.0  # 10 minutes
@@ -244,7 +288,13 @@ async def _apply_set_stats(p: dict, kwargs: dict) -> tuple[bool, str, bool]:
             try:
                 val = max(1, min(100, int(v)))
                 for mode in modes:
+                    if mode == 'test' and sk == 'finishing':
+                        continue
                     if mode not in stats: stats[mode] = {}
+                    if mode == 'test':
+                        p.setdefault('test_roles', [])
+                    elif mode == 'ipl':
+                        p.setdefault('ipl_roles', [])
                     old = stats[mode].get(sk, 'N/A')
                     stats[mode][sk] = val
                     changes.append(f"{mode.upper()} {k}: {old} → {val}")
@@ -252,6 +302,8 @@ async def _apply_set_stats(p: dict, kwargs: dict) -> tuple[bool, str, bool]:
             except ValueError:
                 return False, f"❌ Invalid value for {k}: `{v}` (must be 1-100)", True
         if not has_updates:
+            if target_format == 'test' and any(k == 'fin' for k in kwargs):
+                return False, "ℹ️ Test format does not use `fin` (Finisher) stats.", True
             return (
                 False,
                 "⚠️ No valid stats found.\nKeys: cap, wk, top, mid, def, all, pacer, spin, fin, field",
@@ -505,41 +557,39 @@ async def add_player(update: Update, context: ContextTypes.DEFAULT_TYPE):
         roles = validated_roles
         image_url = parsed['image'].strip()
             
-        # ID Generation
-        # IND_ROHIT style?
-        clean_name = name.upper().replace(' ', '_')
-        player_id = f"PL_{clean_name[:10]}"
-        
+        # ID Generation (exact-name lookup + collision-free slug)
+        existing_p, player_id = await _resolve_or_make_player_id(name, "PL_", "cricket")
+
         # Handle Image
-        # We need to send it to Telegram to get a file_id, OR rely on URL.
-        # Prompt says: "Download image... Store Telegram file_id"
-        # To get file_id, we can send it to self (bot) or user?
-        # Let's send to user, get the message, extract file_id.
         msg = await context.bot.send_photo(chat_id=update.effective_chat.id, photo=image_url, caption=f"Added {name}")
         image_file_id = msg.photo[-1].file_id
-        
-        player = {
-            "player_id": player_id,
-            "name": name,
-            "roles": roles,
-            "image_url": image_url,          # original web URL (for href preview)
-            "image_file_id": image_file_id,  # Telegram file_id (backup / fallback)
-            "ipl_image_url": image_url,      # same image used for IPL by default
-            "ipl_image_file_id": image_file_id,
-            "ipl_roles": list(roles),
-            "api_reference": {},
-            "stats": {}
-        }
+
+        if existing_p:
+            player = existing_p
+            player["roles"] = roles
+            player["image_url"] = image_url
+            player["image_file_id"] = image_file_id
+            player.setdefault("ipl_image_url", image_url)
+            player.setdefault("ipl_image_file_id", image_file_id)
+            player.setdefault("ipl_roles", list(roles))
+        else:
+            player = {
+                "player_id": player_id,
+                "name": name,
+                "sport": "cricket",
+                "roles": roles,
+                "image_url": image_url,          # original web URL (for href preview)
+                "image_file_id": image_file_id,  # Telegram file_id (backup / fallback)
+                "ipl_image_url": image_url,      # same image used for IPL by default
+                "ipl_image_file_id": image_file_id,
+                "ipl_roles": list(roles),
+                "api_reference": {},
+                "stats": {}
+            }
         await save_player(player)
 
-        
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-        keyboard = [[InlineKeyboardButton("🎲 Generate Stats (ODI)", callback_data=f"gen_odi_{player_id}")]]
-        reply_markup = InlineKeyboardMarkup(keyboard)
-        
         await update.message.reply_text(
-            f"✅ Player Added!\nID: {player_id}\nName: {name}\nRoles: {roles}",
-            reply_markup=reply_markup
+            f"✅ Player Added!\nID: {player_id}\nName: {name}\nRoles: {roles}"
         )
         
     except Exception as e:
@@ -708,9 +758,8 @@ async def add_player_fifa(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 fifa_stats[pos_key] = 0
         
         
-        # ID Generation
-        clean_name = name.upper().replace(' ', '_')
-        player_id = f"fifa_man_{clean_name[:10]}"
+        # ID Generation (exact-name lookup + collision-free slug)
+        _, player_id = await _resolve_or_make_player_id(name, "fifa_man_", "football")
         
         # Image Store
         msg = await context.bot.send_photo(chat_id=update.effective_chat.id, photo=image_url, caption=f"Added {name}")
@@ -1456,7 +1505,7 @@ async def handle_view_test_callback(update: Update, context: ContextTypes.DEFAUL
     if not stats:
         await query.answer("No Test Stats available", show_alert=True)
         return
-    test_roles = p.get('test_roles', p.get('roles', []))
+    test_roles = p.get('test_roles') or []
     def fmt(data):
         if isinstance(data, int): return str(data)
         parts = []
@@ -1472,7 +1521,7 @@ async def handle_view_test_callback(update: Update, context: ContextTypes.DEFAUL
         return '\n'.join(parts)
     
     p_name_safe = _html.escape(p.get('name', 'Player'))
-    roles_safe = _html.escape(', '.join(test_roles))
+    roles_safe = _html.escape(', '.join(test_roles)) if test_roles else 'None'
     text_html = (
         f"🏏 <b>{p_name_safe}</b>\n"
         f"<i>Test Stats</i>\n"
@@ -1560,7 +1609,7 @@ async def modify_stat_generic(update: Update, context: ContextTypes.DEFAULT_TYPE
         
     # Update Stats
     stats = p.get('stats', {})
-    modes = ['ipl', 'odi', 'test']
+    modes = ['ipl', 'odi'] if stat_key == 'finishing' else ['ipl', 'odi', 'test']
     
     changes = []
     
@@ -1981,8 +2030,9 @@ async def add_player_wwe(update, context):
             try:    wwe_stats[sk] = max(1, min(100, int(parsed.get(sk, 70))))
             except: wwe_stats[sk] = 70
 
-        clean  = name.upper().replace(" ","_").replace(".","").replace("'","")
-        pid    = f"wwe_women_{clean[:20]}" if is_female else f"wwe_{clean[:20]}"
+        _, pid = await _resolve_or_make_player_id(
+            name, "wwe_women_" if is_female else "wwe_", "wwe"
+        )
 
         msg = await context.bot.send_photo(
             chat_id=update.effective_chat.id,
@@ -2280,7 +2330,7 @@ async def add_player_ipl(update, context):
     """/add_playeripl name=X roles=A,B image=URL"""
     if not await check_admin(update): return
     import re
-    text = update.message.text.replace("/add_playeripl", "").strip()
+    text = re.sub(r"^/add_playeripl(@\w+)?\s*", "", update.message.text or "", flags=re.IGNORECASE).strip()
     if not re.match(r"^(name|roles|image)\s*=", text, re.IGNORECASE):
         text = "name=" + text
     text += " "
@@ -2293,40 +2343,61 @@ async def add_player_ipl(update, context):
     name, image_url = parsed["name"], parsed["image"]
     from config import POSITIONS_T20
     valid_map = {r.lower(): r for r in POSITIONS_T20}
-    aliases = {"hitting":"Top","keeper":"WK","cap":"Captain","pace":"Pacer","spin":"Spinner","all":"All Rounder"}
+    aliases = {
+        "hitting": "Top", "keeper": "WK", "cap": "Captain",
+        "pace": "Pacer", "spin": "Spinner", "all": "All Rounder",
+        "ar": "All Rounder", "allrounder": "All Rounder", "all-rounder": "All Rounder",
+        "mid": "Middle", "fin": "Finisher", "field": "Fielder",
+    }
     final_roles = [valid_map.get(r.strip().lower(), aliases.get(r.strip().lower(), r.strip()))
                    for r in parsed["roles"].split(",") if r.strip()]
-    clean = name.upper().replace(" ", "_")
-    pid = f"PL_{clean[:10]}"
-    from database import get_player_by_name, save_player, get_player
-    p = await get_player(pid) or await get_player_by_name(name)
+    from database import save_player
+    p, pid = await _resolve_or_make_player_id(name, "PL_", "cricket")
     if not p:
-        p = {"player_id": pid, "name": name, "roles": [], "image_file_id": None,
-             "ipl_roles": final_roles, "ipl_image_file_id": None, "stats": {"ipl": {}}}
+        p = {"player_id": pid, "name": name, "sport": "cricket", "roles": [], "image_file_id": None,
+             "ipl_roles": final_roles, "ipl_image_file_id": None, "ipl_image_url": image_url,
+             "image_url": image_url, "stats": {"ipl": {}}}
     else:
+        p.setdefault("sport", "cricket")
         p["ipl_roles"] = final_roles
+        p["ipl_image_url"] = image_url
+        if not p.get("image_url"):
+            p["image_url"] = image_url
+        p.setdefault("stats", {}).setdefault("ipl", {})
     msg = await context.bot.send_photo(chat_id=update.effective_chat.id, photo=image_url, caption=f"IPL: {name}")
     p["ipl_image_file_id"] = msg.photo[-1].file_id
+    if not p.get("image_file_id"):
+        p["image_file_id"] = p["ipl_image_file_id"]
     await save_player(p)
-    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🎲 Generate Stats (IPL)", callback_data=f"gen_ipl_{pid}")]])
-    await update.message.reply_text(f"✅ IPL data updated for *{esc(name)}*", reply_markup=kb, parse_mode="Markdown")
+    await update.message.reply_text(f"✅ IPL data updated for *{esc(p['name'])}*", parse_mode="Markdown")
 
 
 async def add_role_ipl(update, context):
     if not await check_admin(update): return
-    text = update.message.text.replace("/add_roleipl", "").strip()
-    parts = text.rsplit(" ", 1)
-    if len(parts) < 2:
-        await update.message.reply_text("Usage: /add_roleipl Name Role")
-        return
-    name, role_input = parts[0].strip(), parts[1].strip()
+    import re
+    text = re.sub(r"^/add_roleipl(@\w+)?\s*", "", update.message.text or "", flags=re.IGNORECASE).strip()
     from config import POSITIONS_T20
     valid_map = {r.lower(): r for r in POSITIONS_T20}
-    aliases = {"hitting":"Top","keeper":"WK","cap":"Captain","pace":"Pacer","spin":"Spinner","all":"All Rounder"}
-    target = valid_map.get(role_input.lower(), aliases.get(role_input.lower(), role_input))
-    from database import get_player_by_name, save_player
-    p = await get_player_by_name(name)
+    aliases = {
+        "hitting": "Top", "keeper": "WK", "cap": "Captain",
+        "pace": "Pacer", "spin": "Spinner", "all": "All Rounder",
+        "ar": "All Rounder", "allrounder": "All Rounder", "all-rounder": "All Rounder",
+        "mid": "Middle", "fin": "Finisher", "field": "Fielder",
+    }
+    candidates = sorted(set(list(valid_map.keys()) + list(aliases.keys())), key=len, reverse=True)
+    role_input, name = None, None
+    text_lower = text.lower()
+    for key in candidates:
+        if text_lower.endswith(key) and (len(text_lower) == len(key) or text_lower[len(text_lower) - len(key) - 1].isspace()):
+            role_input = key
+            name = text[:len(text) - len(key)].strip()
+            break
+    if not role_input or not name:
+        await update.message.reply_text("Usage: /add_roleipl Name Role\nRoles: Captain, WK, Top, Middle, All Rounder, Finisher, Pacer, Spinner, Fielder")
+        return
+    target = valid_map.get(role_input, aliases.get(role_input, role_input))
+    from database import get_player_by_name_and_sport, save_player
+    p = await get_player_by_name_and_sport(name, "cricket")
     if not p:
         await update.message.reply_text("Player not found.")
         return
@@ -2342,7 +2413,8 @@ async def add_role_ipl(update, context):
 
 async def rem_role_ipl(update, context):
     if not await check_admin(update): return
-    text = update.message.text.replace("/rem_roleipl", "").strip()
+    import re
+    text = re.sub(r"^/rem_roleipl(@\w+)?\s*", "", update.message.text or "", flags=re.IGNORECASE).strip()
     # Known roles — match from end of input to support multi-word roles like "All Rounder"
     KNOWN_ROLES = ["All Rounder", "Captain", "WK", "Top", "Middle", "Finisher", "Pacer", "Spinner", "Fielder"]
     role_input, name = None, None
@@ -2355,8 +2427,8 @@ async def rem_role_ipl(update, context):
     if not role_input or not name:
         await update.message.reply_text("Usage: /rem_roleipl Name Role\nRoles: Captain, WK, Top, Middle, All Rounder, Finisher, Pacer, Spinner, Fielder")
         return
-    from database import get_player_by_name, save_player
-    p = await get_player_by_name(name)
+    from database import get_player_by_name_and_sport, save_player
+    p = await get_player_by_name_and_sport(name, "cricket")
     if not p:
         await update.message.reply_text("Player not found.")
         return
@@ -2373,9 +2445,10 @@ async def rem_role_ipl(update, context):
 
 async def add_role_test(update, context):
     if not await check_admin(update): return
+    import re
     msg = getattr(update, 'effective_message', None) or getattr(update, 'message', None)
     if not msg or not msg.text: return
-    text = msg.text.replace("/add_roletest", "").strip()
+    text = re.sub(r"^/add_roletest(@\w+)?\s*", "", msg.text, flags=re.IGNORECASE).strip()
     KNOWN_ROLES = ["All Rounder", "Captain", "WK", "Top", "Middle", "Defence", "Pacer", "Spinner", "Fielder"]
     role_input, name = None, None
     text_lower = text.lower()
@@ -2387,8 +2460,8 @@ async def add_role_test(update, context):
     if not role_input or not name:
         await update.message.reply_text("Usage: /add_roletest Name Role\nRoles: Captain, WK, Top, Middle, Defence, All Rounder, Pacer, Spinner, Fielder")
         return
-    from database import get_player_by_name, save_player
-    p = await get_player_by_name(name)
+    from database import get_player_by_name_and_sport, save_player
+    p = await get_player_by_name_and_sport(name, "cricket")
     if not p:
         await update.message.reply_text("Player not found.")
         return
@@ -2404,8 +2477,9 @@ async def add_role_test(update, context):
 
 async def rem_role_test(update, context):
     if not await check_admin(update): return
-    text = update.message.text.replace("/rem_roletest", "").strip()
-    KNOWN_ROLES = ["All Rounder", "Captain", "WK", "Top", "Middle", "Defence", "Pacer", "Spinner", "Fielder"]
+    import re
+    text = re.sub(r"^/rem_roletest(@\w+)?\s*", "", update.message.text or "", flags=re.IGNORECASE).strip()
+    KNOWN_ROLES = ["All Rounder", "Captain", "WK", "Top", "Middle", "Defence", "Pacer", "Spinner", "Fielder", "Finisher"]
     role_input, name = None, None
     text_lower = text.lower()
     for role in sorted(KNOWN_ROLES, key=len, reverse=True):
@@ -2416,8 +2490,8 @@ async def rem_role_test(update, context):
     if not role_input or not name:
         await update.message.reply_text("Usage: /rem_roletest Name Role\nRoles: Captain, WK, Top, Middle, Defence, All Rounder, Pacer, Spinner, Fielder")
         return
-    from database import get_player_by_name, save_player
-    p = await get_player_by_name(name)
+    from database import get_player_by_name_and_sport, save_player
+    p = await get_player_by_name_and_sport(name, "cricket")
     if not p:
         await update.message.reply_text("Player not found.")
         return
@@ -2429,7 +2503,7 @@ async def rem_role_test(update, context):
         await save_player(p)
         await update.message.reply_text(f"✅ Removed {found} from {p['name']} (Test).")
     else:
-        await update.message.reply_text(f"⚠️ Role {role_input} not found for {name} (Test).")
+        await update.message.reply_text(f"⚠️ Role {role_input} not found for {p['name']} (Test).")
 
 
 async def rem_player_odi(update, context):
@@ -2494,7 +2568,7 @@ async def add_player_test(update, context):
     """
     if not await check_admin(update): return
     import re
-    text = update.message.text.replace("/add_playertest", "").strip()
+    text = re.sub(r"^/add_playertest(@\w+)?\s*", "", update.message.text or "", flags=re.IGNORECASE).strip()
     # Allow bare name if no key= prefix given
     if not re.match(r"^(name|roles|image)\s*=", text, re.IGNORECASE):
         text = "name=" + text
@@ -2515,25 +2589,25 @@ async def add_player_test(update, context):
     VALID_TEST_ROLES = {"Captain", "WK", "Top", "Middle", "Defence", "All Rounder", "Pacer", "Spinner", "Fielder"}
     role_aliases = {
         "cap": "Captain", "keeper": "WK", "wk": "WK", "ar": "All Rounder",
-        "allrounder": "All Rounder", "pace": "Pacer", "spin": "Spinner",
-        "def": "Defence", "defence": "Defence", "field": "Fielder"
+        "all": "All Rounder", "allrounder": "All Rounder", "all-rounder": "All Rounder",
+        "pace": "Pacer", "spin": "Spinner",
+        "def": "Defence", "defence": "Defence", "field": "Fielder", "mid": "Middle",
     }
     valid_map = {r.lower(): r for r in VALID_TEST_ROLES}
     raw_roles = [r.strip() for r in parsed.get("roles", "").split(",") if r.strip()]
     final_roles = [valid_map.get(r.lower(), role_aliases.get(r.lower(), r)) for r in raw_roles]
     final_roles = [r for r in final_roles if r in VALID_TEST_ROLES]
 
-    from database import get_player_by_name, save_player
-    import re as _re
-    p = await get_player_by_name(name)
+    from database import save_player
+    p, new_pid = await _resolve_or_make_player_id(name, "TEST_", "cricket")
     if not p:
-        slug = _re.sub(r'[^a-z0-9]', '_', name.lower()).strip('_')
         p = {
-            "player_id": f"TEST_{slug.upper()[:12]}",
+            "player_id": new_pid,
             "name": name, "sport": "cricket",
             "roles": [], "ipl_roles": [], "test_roles": [],
             "stats": {}
         }
+    p.setdefault("sport", "cricket")
     p.setdefault("stats", {})
     p.setdefault("test_roles", [])
     if final_roles:
@@ -2548,14 +2622,11 @@ async def add_player_test(update, context):
             "bowling_pace": 0, "bowling_spin": 0, "fielding": 0
         }
     await save_player(p)
-    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-    pid = p["player_id"]
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🎲 Generate Stats (Test)", callback_data=f"gen_test_{pid}")]])
-    roles_txt = esc(", ".join(final_roles) if final_roles else "None (use /add_roletest to add)")
+    roles_txt = esc(", ".join(p.get("test_roles", [])) if p.get("test_roles") else "None (use /add_roletest to add)")
     await update.message.reply_text(
         f"✅ Test player *{esc(name)}* added/updated.\nRoles: {roles_txt}\n"
-        f"Use `/setstats name={esc(name)} format=test cap=80 ...` to set stats.",
-        reply_markup=kb, parse_mode="Markdown"
+        f"Use `/setstats {esc(name)} format=test cap=80 ...` to set stats.",
+        parse_mode="Markdown"
     )
 
 
@@ -3511,8 +3582,8 @@ async def add_player_pkl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("❌ Rarity must be: common / rare / epic / legend")
         return
 
-    # Build player_id
-    player_id = "PL_" + name.upper().replace(" ", "_")[:12]
+    # Build collision-free player_id
+    _, player_id = await _resolve_or_make_player_id(name, "PL_", "kabaddi")
 
     from database import get_db, clear_player_cache
     db = get_db()
