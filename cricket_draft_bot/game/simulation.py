@@ -106,7 +106,7 @@ def calculate_slot_score(player: Player, role: str, mode: str) -> float:
         if "IPL" in mode:
             effective_roles = player.ipl_roles if player.ipl_roles else player.roles
         elif "Test" in mode:
-            effective_roles = getattr(player, 'test_roles', None) or player.roles
+            effective_roles = getattr(player, 'test_roles', None) or []
         else:  # ODI and others
             effective_roles = player.roles
 
