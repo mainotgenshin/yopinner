@@ -810,67 +810,8 @@ async def _startup_recovery(bot):
 
 async def _auto_simulate(bot, match_id: str):
     """Trigger simulation for a READY_CHECK match that timed out."""
-    from handlers.ready import _get_ready_lock
-    lock = _get_ready_lock(match_id)
-    async with lock:
-        from game.state import load_match_state, save_match_state
-        from game.simulation import run_simulation
-        from utils.rate_limit import debouncer
-
-        logger = logging.getLogger(__name__)
-        try:
-            match = await load_match_state(match_id)
-            if not match or match.state != "READY_CHECK":
-                return
-
-            match.state = "SIMULATING"
-            match.team_a.is_ready = True
-            match.team_b.is_ready = True
-            await save_match_state(match)
-
-            try:
-                result_text = await run_simulation(match, bot=bot)
-            except Exception as sim_e:
-                logger.error(f"Auto-simulation computation failed for {match_id}: {sim_e}", exc_info=True)
-                match.state = "READY_CHECK"
-                match.team_a.is_ready = False
-                match.team_b.is_ready = False
-                await save_match_state(match)
-                return
-
-            match.state = "FINISHED"
-            match.finished_at = time.time()
-            await save_match_state(match)
-
-            # Clean up debouncer state for this match to prevent memory leak
-            debouncer.cancel_updates(match.chat_id, match.draft_message_id)
-
-            msg = f"⏰ *Auto-Ready triggered (5min timeout)*\n\n{result_text}"
-            try:
-                await bot.send_message(
-                    chat_id=match.chat_id,
-                    text=msg,
-                    parse_mode="Markdown"
-                )
-            except Exception as send_err:
-                logger.warning(f"Auto-ready markdown send failed: {send_err}. Retrying as plain text...")
-                try:
-                    await bot.send_message(
-                        chat_id=match.chat_id,
-                        text=msg,
-                        parse_mode=None
-                    )
-                except Exception as final_err:
-                    logger.error(f"Auto-ready plain text send failed: {final_err}")
-
-            # Queue draft board for background unpin (Option 3: zero quota collision)
-            pinned_id = getattr(match, 'pinned_message_id', None)
-            if pinned_id:
-                from handlers.draft import queue_unpin
-                queue_unpin(match.chat_id, pinned_id)
-
-        except Exception as e:
-            logger.error(f"Auto-simulate failed for {match_id}: {e}")
+    from handlers.ready import auto_simulate_match
+    await auto_simulate_match(bot, match_id, delay=0.0)
 
 
 async def _refresh_draft_ui(bot, match_id: str, delay: float = 0.0):
