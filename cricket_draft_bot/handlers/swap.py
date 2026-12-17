@@ -193,44 +193,47 @@ async def handle_swap_pick2(update: Update, context: ContextTypes.DEFAULT_TYPE):
     p2_slot = parts[3]  # Slot name for player 2
 
     user_id = query.from_user.id
-    match = await load_match_state(match_id)
-    if not match:
-        await query.edit_message_text("⛔ Match no longer exists.")
-        return
+    from handlers.ready import _get_ready_lock, refresh_ready_check_board
 
-    if match.state not in ("READY_CHECK", "DRAFTING"):
-        await query.edit_message_text("⛔ Swap is no longer available.")
-        return
+    async with _get_ready_lock(match_id):
+        match = await load_match_state(match_id)
+        if not match:
+            await query.edit_message_text("⛔ Match no longer exists.")
+            return
 
-    team = _get_user_team(match, user_id)
-    if not team:
-        await query.edit_message_text("⛔ You are not part of this match.")
-        return
+        if match.state not in ("READY_CHECK", "DRAFTING"):
+            await query.edit_message_text("⛔ Swap is no longer available.")
+            return
 
-    if getattr(team, "swaps_used", 0) >= 1:
-        await query.edit_message_text("⛔ You already used your swap.")
-        return
+        team = _get_user_team(match, user_id)
+        if not team:
+            await query.edit_message_text("⛔ You are not part of this match.")
+            return
 
-    # Look up both players by their slot name
-    p1_obj = team.slots.get(p1_slot)
-    p2_obj = team.slots.get(p2_slot)
+        if getattr(team, "swaps_used", 0) >= 1:
+            await query.edit_message_text("⛔ You already used your swap.")
+            return
 
-    if not p1_obj or not p2_obj:
-        await query.edit_message_text("⛔ Could not find one or both players in your squad. Please try again.")
-        return
+        # Look up both players by their slot name
+        p1_obj = team.slots.get(p1_slot)
+        p2_obj = team.slots.get(p2_slot)
 
-    # Execute the swap
-    team.slots[p1_slot] = p2_obj
-    team.slots[p2_slot] = p1_obj
-    team.swaps_used = 1
-    team.is_ready = False  # Position change invalidates ready status — player must re-confirm!
+        if not p1_obj or not p2_obj:
+            await query.edit_message_text("⛔ Could not find one or both players in your squad. Please try again.")
+            return
 
-    # Reset terminate votes on move (#1: Reset on Move)
-    if getattr(match, 'terminate_votes', None):
-        match.terminate_votes = []
-        match.terminate_requested_at = 0.0
+        # Execute the swap
+        team.slots[p1_slot] = p2_obj
+        team.slots[p2_slot] = p1_obj
+        team.swaps_used = 1
+        team.is_ready = False  # Position change invalidates ready status — player must re-confirm!
 
-    await save_match_state(match)
+        # Reset terminate votes on move (#1: Reset on Move)
+        if getattr(match, 'terminate_votes', None):
+            match.terminate_votes = []
+            match.terminate_requested_at = 0.0
+
+        await save_match_state(match)
 
     # Build the "Go Back to Match" URL
     # For supergroups (chat_id like -100xxxxxxxxxx) → t.me/c/{id_without_minus100}/{msg_id}
@@ -264,72 +267,11 @@ async def handle_swap_pick2(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Silently refresh the group message to update readiness & swap buttons
     try:
-        import html as _html
-        from handlers.draft import format_draft_board
-        from utils.banners import get_banner_for_match
-
-        fresh_match = await load_match_state(match.match_id)
-        if not fresh_match or fresh_match.state not in ("READY_CHECK", "DRAFTING"):
-            return
-
-        board_text = format_draft_board(fresh_match, include_turn=False)
-        a_status = "✅" if fresh_match.team_a.is_ready else "⏳"
-        b_status = "✅" if fresh_match.team_b.is_ready else "⏳"
-        name_a_safe = _html.escape(fresh_match.team_a.owner_name or "Player 1")
-        name_b_safe = _html.escape(fresh_match.team_b.owner_name or "Player 2")
-
-        if not fresh_match.team_a.is_ready and not fresh_match.team_b.is_ready:
-            status_line = "Waiting for both..."
-        elif fresh_match.team_a.is_ready and fresh_match.team_b.is_ready:
-            status_line = "All ready! Starting simulation..."
-        else:
-            status_line = "Waiting for ready..."
-
-        ready_text = (
-            f"{board_text}\n\n✅ <b>Draft Complete!</b>\n\n"
-            f"{name_a_safe}: {a_status}\n"
-            f"{name_b_safe}: {b_status}\n\n"
-            f"{status_line}"
-        )
-
-        keyboard = [[InlineKeyboardButton("🚀 READY", callback_data=f"ready_{fresh_match.match_id}")]]
-
-        # Keep Swap button visible if EITHER team still has their swap unconsumed
-        a_swaps = getattr(fresh_match.team_a, 'swaps_used', 0)
-        b_swaps = getattr(fresh_match.team_b, 'swaps_used', 0)
-        if a_swaps < 1 or b_swaps < 1:
-            bot_uname = context.bot.username
-            swap_url = f"https://t.me/{bot_uname}?start=swap_{fresh_match.match_id}"
-            keyboard.append([InlineKeyboardButton("🔀 Swap Positions (1 Left)", url=swap_url)])
-
-        banner = await get_banner_for_match(fresh_match)
-        media_is_url = bool(banner and str(banner).startswith("http"))
-        href_text = f'<a href="{banner}">&#8205;</a>' + ready_text if media_is_url else ready_text
-
-        if media_is_url:
-            try:
-                await context.bot.edit_message_text(
-                    chat_id=fresh_match.chat_id,
-                    message_id=fresh_match.draft_message_id,
-                    text=href_text,
-                    reply_markup=InlineKeyboardMarkup(keyboard),
-                    parse_mode="HTML",
-                    disable_web_page_preview=False
-                )
-            except Exception:
-                pass
-        else:
-            try:
-                await context.bot.edit_message_caption(
-                    chat_id=fresh_match.chat_id,
-                    message_id=fresh_match.draft_message_id,
-                    caption=ready_text,
-                    reply_markup=InlineKeyboardMarkup(keyboard),
-                    parse_mode="HTML"
-                )
-            except Exception:
-                pass
-
+        async with _get_ready_lock(match.match_id):
+            fresh_match = await load_match_state(match.match_id)
+            if not fresh_match or fresh_match.state != "READY_CHECK":
+                return
+            await refresh_ready_check_board(context.bot, fresh_match)
     except Exception as e:
         logger.warning(f"Could not refresh group message after swap: {e}")
 
