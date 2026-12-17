@@ -768,72 +768,16 @@ async def handle_assign(update: Update, context: ContextTypes.DEFAULT_TYPE, matc
         match.team_b.drafted_slots = dict(match.team_b.slots)
         await save_match_state(match)
 
-        # Start 5-min auto-simulate timer (live — not just on startup recovery)
-        async def _auto_ready_live(bot, match_id, chat_id):
-            await asyncio.sleep(300)  # 5 minutes
-            from handlers.ready import _get_ready_lock
-            lock = _get_ready_lock(match_id)
-            async with lock:
-                from game.state import load_match_state, save_match_state as _save
-                from game.simulation import run_simulation
-                from utils.rate_limit import debouncer
-                m = await load_match_state(match_id)
-                if not m or m.state != "READY_CHECK":
-                    return  # Already simulated or cancelled
-                try:
-                    m.state = "SIMULATING"
-                    m.team_a.is_ready = True
-                    m.team_b.is_ready = True
-                    await _save(m)
-
-                    try:
-                        result_text = await run_simulation(m, bot=bot)  # async, returns str
-                    except Exception as sim_e:
-                        logger.error(f"Auto-ready live simulation error for {match_id}: {sim_e}", exc_info=True)
-                        m.state = "READY_CHECK"
-                        m.team_a.is_ready = False
-                        m.team_b.is_ready = False
-                        await _save(m)
-                        return
-
-                    m.state = "FINISHED"
-                    m.finished_at = time.time()
-                    await _save(m)
-
-                    debouncer.cancel_updates(chat_id, m.draft_message_id)
-                    msg = f"⏰ *Auto-Ready triggered (5min timeout)*\n\n{result_text}"
-                    try:
-                        await bot.send_message(chat_id=chat_id, text=msg, parse_mode="Markdown")
-                    except Exception:
-                        try:
-                            await bot.send_message(chat_id=chat_id, text=msg, parse_mode=None)
-                        except Exception:
-                            pass
-                    pinned = getattr(m, 'pinned_message_id', None)
-                    if pinned:
-                        queue_unpin(chat_id, pinned)
-
-                except Exception as e:
-                    logger.error(f"Auto-ready live failed for {match_id}: {e}")
-
-
-        asyncio.create_task(_auto_ready_live(context.bot, match.match_id, match.chat_id))
+        # Start 5-min auto-simulate timer (live — shares helper with startup/maintenance recovery)
+        from handlers.ready import auto_simulate_match, build_ready_keyboard
+        asyncio.create_task(auto_simulate_match(context.bot, match.match_id, delay=300.0))
 
         # Draft done — cancel AFK timer (no more turns) and clean terminate lock
         cancel_afk_timer(match.match_id)
         _TERMINATE_LOCKS.pop(match.match_id, None)
 
-        board_text = format_draft_board(match)
         # Final Board Update
-        keyboard = [[InlineKeyboardButton("🚀 READY", callback_data=f"ready_{match.match_id}")]]
-        
-        # Add Swap button as a direct DM deep-link (each team gets 1 swap)
-        a_swaps = getattr(match.team_a, 'swaps_used', 0)
-        b_swaps = getattr(match.team_b, 'swaps_used', 0)
-        if a_swaps < 1 or b_swaps < 1:
-            bot_uname = context.bot.username
-            swap_url = f"https://t.me/{bot_uname}?start=swap_{match.match_id}"
-            keyboard.append([InlineKeyboardButton("🔀 Swap Positions (1 Left)", url=swap_url)])
+        keyboard = build_ready_keyboard(context.bot.username, match)
         banner = await get_banner_for_match(match)
         await update_draft_message(update, context, match, f"{format_draft_board(match, include_turn=False)}\n\n✅ <b>Draft Complete!</b> Waiting for Ready...", keyboard, media=banner)
         return
