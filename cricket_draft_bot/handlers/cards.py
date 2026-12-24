@@ -2408,7 +2408,11 @@ async def handle_offer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if c.get("rarity") != req_rarity or c.get("edition_id"):
             continue
         qty = c.get("quantity", 1)
-        if fav and c.get("player_id") == fav.get("player_id") and c.get("format") == fav.get("format"):
+        if (
+            fav and not fav.get("edition_id")
+            and c.get("player_id") == fav.get("player_id")
+            and c.get("format") == fav.get("format")
+        ):
             qty -= 1
         if qty > 0:
             total_eligible += qty
@@ -2424,12 +2428,12 @@ async def handle_offer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"📊 *Your Progress:* *{total_eligible}/{req_count}* {r_emoji} {req_rarity.title()} Cards\n"
         f"⏳ *Time Remaining:* {rem_days}d {rem_hours}h\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"_(Cards from any sport qualify. Duplicates are consumed first; your favorite card is safe.)_"
+        f"_(Cards from any sport qualify. You can choose exact copies — duplicates appear side-by-side. Favorite card is safe.)_"
     )
 
     if has_enough:
         kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton("🎁 Claim Edition Card", callback_data=f"offer_claim|{user.id}")
+            InlineKeyboardButton(f"🎁 Select Cards ({req_count})", callback_data=f"offer_pick|{user.id}")
         ]])
     else:
         kb = InlineKeyboardMarkup([[
@@ -2445,7 +2449,7 @@ async def handle_offer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"📊 <b>Your Progress:</b> <b>{total_eligible}/{req_count}</b> {r_emoji} {req_rarity.title()} Cards\n"
         f"⏳ <b>Time Remaining:</b> {rem_days}d {rem_hours}h\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"<i>(Cards from any sport qualify. Duplicates are consumed first; your favorite card is safe.)</i>"
+        f"<i>(Cards from any sport qualify. You can choose exact copies — duplicates appear side-by-side. Favorite card is safe.)</i>"
     )
 
     if image_url and image_url.startswith("http"):
@@ -2462,71 +2466,772 @@ async def handle_offer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(msg, reply_markup=kb, parse_mode="Markdown")
 
 
+# ── Interactive /offer Card Picker State & Helpers ───────────────────────────
+_PENDING_OFFER_PICKS: dict[int, dict] = {}
+_OFFER_PICK_TTL = 300         # 5 minutes
+_OFFER_PICK_PAGE_SIZE = 8     # readable single-column rows on mobile
+_OFFER_PICK_MAX_SESSIONS = 200
+
+
+def _prune_offer_sessions(now: float) -> None:
+    if len(_PENDING_OFFER_PICKS) <= _OFFER_PICK_MAX_SESSIONS:
+        return
+    expired = [uid for uid, s in _PENDING_OFFER_PICKS.items() if now - s.get("created_at", 0) > _OFFER_PICK_TTL]
+    for uid in expired:
+        _PENDING_OFFER_PICKS.pop(uid, None)
+    if len(_PENDING_OFFER_PICKS) > _OFFER_PICK_MAX_SESSIONS:
+        oldest = sorted(_PENDING_OFFER_PICKS.items(), key=lambda kv: kv[1].get("created_at", 0))
+        for uid, _ in oldest[: len(_PENDING_OFFER_PICKS) - _OFFER_PICK_MAX_SESSIONS]:
+            _PENDING_OFFER_PICKS.pop(uid, None)
+
+
+def _is_private_callback(query) -> bool:
+    chat = getattr(getattr(query, "message", None), "chat", None)
+    ctype = getattr(chat, "type", None)
+    return ctype is None or ctype == "private"
+
+
+def _build_eligible_offer_slots(all_cards: list, fav: dict | None, req_rarity: str) -> tuple[list[dict], bool]:
+    """
+    Flatten eligible cards into 1 selectable slot per copy.
+    - Excludes mythical/edition cards and strictly protects 1 copy of fav_card.
+    - Groups duplicates side-by-side (duplicates first, then lowest OVR first).
+    Returns (slots, fav_protected_match_found).
+    """
+    grouped = []
+    fav_protected = False
+    for c in all_cards:
+        if c.get("rarity") != req_rarity or c.get("edition_id"):
+            continue
+        orig_qty = int(c.get("quantity", 1) or 1)
+        qty = orig_qty
+        is_fav = bool(
+            fav and not fav.get("edition_id")
+            and c.get("player_id") == fav.get("player_id")
+            and c.get("format") == fav.get("format")
+        )
+        if is_fav:
+            qty -= 1
+            fav_protected = True
+        if qty <= 0:
+            continue
+        grouped.append({
+            "player_id": c["player_id"],
+            "format": c["format"],
+            "name": str(c.get("name") or c["player_id"]),
+            "ovr": int(c.get("ovr", 0) or 0),
+            "qty_avail": qty,
+            "is_fav_extra": is_fav,
+        })
+
+    # Duplicates first (grouped together), lowest OVR first within each group
+    grouped.sort(key=lambda g: (0 if g["qty_avail"] > 1 else 1, g["ovr"], g["name"].lower(), g["format"]))
+
+    slots = []
+    for g in grouped:
+        for copy_num in range(1, g["qty_avail"] + 1):
+            slots.append({
+                "player_id": g["player_id"],
+                "format": g["format"],
+                "name": g["name"],
+                "ovr": g["ovr"],
+                "copy_num": copy_num,
+                "copy_total": g["qty_avail"],
+                "is_fav_extra": g["is_fav_extra"],
+            })
+    return slots, fav_protected
+
+
+def _short_card_label(slot: dict, selected: bool) -> str:
+    mark = "✅" if selected else "⬜"
+    nm = slot["name"]
+    if len(nm) > 18:
+        nm = nm[:17] + "…"
+    fmt = FORMAT_LABEL.get(slot["format"], slot["format"].upper())
+    ovr = slot["ovr"]
+    dup_tag = f" [{slot['copy_num']}/{slot['copy_total']}]" if slot["copy_total"] > 1 else ""
+    fav_tag = " ⭐" if slot.get("is_fav_extra") else ""
+    return f"{mark} {nm} ({fmt}) {ovr}{dup_tag}{fav_tag}"
+
+
+async def _edit_offer_ui(query, text: str, reply_markup=None, parse_mode: str = "HTML") -> None:
+    """Edit DM offer message safely, ignoring 'Message is not modified' noise."""
+    try:
+        if query.message and getattr(query.message, "photo", None):
+            await query.edit_message_caption(
+                caption=text, reply_markup=reply_markup, parse_mode=parse_mode
+            )
+        else:
+            await query.edit_message_text(
+                text=text, reply_markup=reply_markup, parse_mode=parse_mode,
+                disable_web_page_preview=True
+            )
+    except Exception as e:
+        if "message is not modified" not in str(e).lower():
+            raise
+
+
+def _render_offer_picker(user_id: int, session: dict) -> tuple[str, InlineKeyboardMarkup]:
+    slots = session["slots"]
+    selected = session["selected"]
+    req_count = session["req_count"]
+    sid = session["session_id"]
+    total_pages = max(1, (len(slots) + _OFFER_PICK_PAGE_SIZE - 1) // _OFFER_PICK_PAGE_SIZE)
+    page = max(0, min(session.get("page", 0), total_pages - 1))
+    session["page"] = page
+
+    start = page * _OFFER_PICK_PAGE_SIZE
+    end = min(start + _OFFER_PICK_PAGE_SIZE, len(slots))
+
+    name_html = html.escape(str(session.get("player_name", "")))
+    ed_html = html.escape(str(session.get("edition", "")))
+    rarity_title = html.escape(str(session.get("req_rarity", "legend")).title())
+    fav_note = "\n⭐ <i>Your favorite copy is hidden &amp; protected.</i>" if session.get("fav_protected") else ""
+    dup_note = "\n<i>Duplicates are listed first, side-by-side (e.g. [1/2], [2/2]).</i>"
+
+    text = (
+        f"🎁 <b>Select {req_count} {rarity_title} Cards</b>\n"
+        f"For: ✨ <b>{name_html} ({ed_html})</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"Selected: <b>{len(selected)}/{req_count}</b> | Page <b>{page + 1}/{total_pages}</b>"
+        f"{dup_note}{fav_note}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"Tap cards below to select or unselect:"
+    )
+
+    rows = []
+    for idx in range(start, end):
+        label = _short_card_label(slots[idx], idx in selected)
+        rows.append([InlineKeyboardButton(label, callback_data=f"op_t|{user_id}|{sid}|{idx}")])
+
+    nav_row = []
+    if page > 0:
+        nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"op_p|{user_id}|{sid}|{page - 1}"))
+    nav_row.append(InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="op_n"))
+    if page < total_pages - 1:
+        nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"op_p|{user_id}|{sid}|{page + 1}"))
+    rows.append(nav_row)
+
+    action_row = []
+    if len(selected) < req_count:
+        action_row.append(InlineKeyboardButton("⚡ Auto-fill", callback_data=f"op_a|{user_id}|{sid}"))
+    if selected:
+        action_row.append(InlineKeyboardButton("🧹 Clear", callback_data=f"op_c|{user_id}|{sid}"))
+    if action_row:
+        rows.append(action_row)
+
+    if len(selected) == req_count:
+        rows.append([InlineKeyboardButton(f"✅ Review & Confirm ({len(selected)}/{req_count})", callback_data=f"op_r|{user_id}|{sid}")])
+    rows.append([InlineKeyboardButton("❌ Cancel", callback_data=f"op_x|{user_id}|{sid}")])
+
+    return text, InlineKeyboardMarkup(rows)
+
+
+def _get_valid_offer_session(query, expected_parts: int) -> tuple[int, str, dict | None, str]:
+    """Validate owner, DM scope, session existence, TTL, and session_id."""
+    if not _is_private_callback(query):
+        return 0, "", None, "dm"
+    parts = query.data.split("|")
+    if len(parts) < expected_parts:
+        return 0, "", None, "bad"
+    owner_id_str = parts[1]
+    sid = parts[2]
+    user_id = query.from_user.id
+    if str(user_id) != owner_id_str:
+        return user_id, sid, None, "unauth"
+    session = _PENDING_OFFER_PICKS.get(user_id)
+    now = time.time()
+    if not session or (now - session.get("created_at", 0)) > _OFFER_PICK_TTL or session.get("session_id") != sid:
+        return user_id, sid, None, "expired"
+    if now >= session.get("expires_at", 0):
+        _PENDING_OFFER_PICKS.pop(user_id, None)
+        return user_id, sid, None, "offer_expired"
+    return user_id, sid, session, "ok"
+
+
+async def _handle_offer_session_error(query, err: str) -> None:
+    if err == "dm":
+        await safe_answer_unauthorized(query, "📬 Please use /offer in bot DM!", cooldown=2.0)
+    elif err == "unauth":
+        await safe_answer_unauthorized(query, "⛔ Not your menu.")
+    elif err == "offer_expired":
+        await query.answer("❌ This offer has expired.", show_alert=True)
+        await _edit_offer_ui(query, "❌ This offer has expired. Your cards were not modified.", reply_markup=None, parse_mode="HTML")
+    else:
+        await query.answer("⌛ Selection expired. Please run /offer again.", show_alert=True)
+        try:
+            await _edit_offer_ui(query, "⌛ <b>Selection expired.</b> Please run /offer again.", reply_markup=None, parse_mode="HTML")
+        except Exception:
+            pass
+
+
+async def _execute_offer_exchange(
+    query,
+    user_id: int,
+    expected_edition_id: str | None,
+    to_consume: list[dict] | None,
+    req_count_expected: int | None = None,
+) -> None:
+    """
+    Atomic, rollback-safe execution for /offer exchanges.
+    - Reserves claimed_users atomically in MongoDB before deducting cards.
+    - Verifies fresh DB ownership & fav_card protection inside per-user lock.
+    - Rolls back partial deductions AND reservation if any step fails.
+    """
+    from database import (
+        get_active_offer, get_user_cards, validate_fav_card,
+        remove_card_from_user, add_card_to_user, add_edition_card_to_user, get_db,
+    )
+
+    offer = await get_active_offer()
+    if not offer or time.time() >= offer.get("expires_at", 0):
+        await _edit_offer_ui(query, "❌ This offer has expired. Your cards were not modified.", reply_markup=None, parse_mode="HTML")
+        return
+
+    edition_id = offer.get("edition_id")
+    if expected_edition_id and edition_id != expected_edition_id:
+        await _edit_offer_ui(
+            query,
+            "⚠️ The active offer changed while you were selecting cards. Please run /offer again.\nYour cards were not modified.",
+            reply_markup=None, parse_mode="HTML",
+        )
+        return
+
+    if user_id in offer.get("claimed_users", []):
+        await _edit_offer_ui(query, "✅ You have already claimed this Special Edition card!", reply_markup=None, parse_mode="HTML")
+        return
+
+    req_rarity = offer.get("submit_rarity", "legend").lower()
+    req_count = int(offer.get("submit_count", 20))
+    if req_count_expected is not None and req_count != req_count_expected:
+        await _edit_offer_ui(
+            query,
+            "⚠️ Offer requirements changed. Please run /offer again.\nYour cards were not modified.",
+            reply_markup=None, parse_mode="HTML",
+        )
+        return
+
+    all_cards, fav = await asyncio.gather(
+        get_user_cards(user_id, include_images=False, use_cache=False),
+        validate_fav_card(user_id),
+    )
+
+    # Build fresh available map per (player_id, format), protecting fav & skipping editions
+    avail_map: dict[tuple[str, str], dict] = {}
+    for c in all_cards:
+        if c.get("rarity") != req_rarity or c.get("edition_id"):
+            continue
+        qty = int(c.get("quantity", 1) or 1)
+        if (
+            fav and not fav.get("edition_id")
+            and c.get("player_id") == fav.get("player_id")
+            and c.get("format") == fav.get("format")
+        ):
+            qty -= 1
+        if qty > 0:
+            key = (c["player_id"], c["format"])
+            avail_map[key] = {
+                "player_id": c["player_id"],
+                "format": c["format"],
+                "ovr": int(c.get("ovr", 0) or 0),
+                "name": str(c.get("name") or c["player_id"]),
+                "available": qty,
+            }
+
+    if to_consume is None:
+        # Legacy fallback path: auto-pick duplicates first, then lowest OVR first
+        eligible = list(avail_map.values())
+        if sum(e["available"] for e in eligible) < req_count:
+            await _edit_offer_ui(
+                query,
+                f"❌ You no longer have {req_count} {req_rarity.title()} cards available.",
+                reply_markup=None, parse_mode="HTML",
+            )
+            return
+        eligible.sort(key=lambda x: (0 if x["available"] > 1 else 1, x["ovr"], x["name"].lower(), x["format"]))
+        agg: dict[tuple[str, str], int] = {}
+        remaining = req_count
+        for e in eligible:
+            if remaining <= 0:
+                break
+            if e["available"] > 1:
+                take = min(e["available"] - 1, remaining)
+                key = (e["player_id"], e["format"])
+                agg[key] = agg.get(key, 0) + take
+                e["available"] -= take
+                remaining -= take
+        if remaining > 0:
+            eligible.sort(key=lambda x: (x["ovr"], x["name"].lower(), x["format"]))
+            for e in eligible:
+                if remaining <= 0:
+                    break
+                if e["available"] > 0:
+                    take = min(e["available"], remaining)
+                    key = (e["player_id"], e["format"])
+                    agg[key] = agg.get(key, 0) + take
+                    e["available"] -= take
+                    remaining -= take
+        to_consume = [{"player_id": k[0], "format": k[1], "count": v} for k, v in agg.items()]
+    else:
+        # Strict validation of manually selected cards
+        total_sel = sum(int(tc.get("count", 0)) for tc in to_consume)
+        if total_sel != req_count:
+            await _edit_offer_ui(
+                query,
+                f"❌ Selection mismatch ({total_sel}/{req_count}). Please run /offer again.\nYour cards were not modified.",
+                reply_markup=None, parse_mode="HTML",
+            )
+            return
+        for tc in to_consume:
+            key = (tc["player_id"], tc["format"])
+            need = int(tc["count"])
+            entry = avail_map.get(key)
+            if not entry or need <= 0 or entry["available"] < need:
+                await _edit_offer_ui(
+                    query,
+                    "⚠️ Your card inventory changed (traded, sold, or favorited) while selecting.\n"
+                    "No cards were deducted — please run /offer again.",
+                    reply_markup=None, parse_mode="HTML",
+                )
+                return
+
+    db = get_db()
+    # Atomic reservation prevents double-claims even across concurrent workers/restarts
+    reserved = await db.system_config.find_one_and_update(
+        {"key": "active_offer", "edition_id": edition_id, "claimed_users": {"$ne": user_id}},
+        {"$addToSet": {"claimed_users": user_id}},
+    )
+    if reserved is None:
+        await _edit_offer_ui(query, "✅ You have already claimed this offer (or it just expired).", reply_markup=None, parse_mode="HTML")
+        return
+
+    async def _release_reservation() -> None:
+        try:
+            await db.system_config.update_one(
+                {"key": "active_offer", "edition_id": edition_id},
+                {"$pull": {"claimed_users": user_id}},
+            )
+        except Exception as _rel_err:
+            logger.error(f"Failed releasing offer reservation for {user_id}: {_rel_err}")
+
+    # Atomic deductions with immediate rollback on ANY partial failure
+    deducted: list[dict] = []
+    try:
+        for tc in to_consume:
+            rem = await remove_card_from_user(user_id, tc["player_id"], tc["format"], quantity=tc["count"])
+            if rem == -1:
+                for d in deducted:
+                    await add_card_to_user(user_id, d["player_id"], d["format"], quantity=d["count"])
+                await _release_reservation()
+                await _edit_offer_ui(
+                    query,
+                    "⚠️ One of your selected cards was no longer available.\n"
+                    "All deducted cards have been restored — please run /offer again.",
+                    reply_markup=None, parse_mode="HTML",
+                )
+                return
+            deducted.append(tc)
+    except Exception as _ded_err:
+        logger.error(f"Offer deduction error for user {user_id}: {_ded_err}", exc_info=True)
+        for d in deducted:
+            try:
+                await add_card_to_user(user_id, d["player_id"], d["format"], quantity=d["count"])
+            except Exception:
+                pass
+        await _release_reservation()
+        await _edit_offer_ui(
+            query,
+            "❌ An error occurred while deducting cards. Any deducted cards have been restored.",
+            reply_markup=None, parse_mode="HTML",
+        )
+        return
+
+    # Grant Special Edition card with full rollback safety
+    try:
+        success, grant_msg = await add_edition_card_to_user(user_id, edition_id)
+        if not success:
+            for d in deducted:
+                await add_card_to_user(user_id, d["player_id"], d["format"], quantity=d["count"])
+            await _release_reservation()
+            err_msg = f"❌ Failed to claim card: {html.escape(str(grant_msg))}\n\nYour sacrificed cards have been restored to your inventory."
+            await _edit_offer_ui(query, err_msg, reply_markup=None, parse_mode="HTML")
+            return
+    except Exception as _grant_err:
+        logger.error(f"Failed to grant edition card to user {user_id}: {_grant_err}", exc_info=True)
+        for d in deducted:
+            try:
+                await add_card_to_user(user_id, d["player_id"], d["format"], quantity=d["count"])
+            except Exception:
+                pass
+        await _release_reservation()
+        await _edit_offer_ui(
+            query,
+            "❌ An unexpected error occurred while claiming. Your sacrificed cards have been restored to your inventory.",
+            reply_markup=None, parse_mode="HTML",
+        )
+        return
+
+    name_html = html.escape(str(offer.get("player_name", "")))
+    ed_html = html.escape(str(offer.get("edition", "")))
+    success_text = (
+        f"🎉 <b>CONGRATULATIONS!</b> 🎉\n\n"
+        f"You successfully sacrificed <b>{req_count} {req_rarity.title()}</b> cards and claimed:\n"
+        f"✨ <b>{name_html} ({ed_html})</b>!\n\n"
+        f"⭐ Rarity: ✨ <b>Mythical</b>\n"
+        f"🏆 OVR: <b>{offer.get('ovr', 90)}</b>\n\n"
+        f"Check out your new mythical card in <code>/mycards</code> or <code>/viewcard {name_html}</code>!"
+    )
+    await _edit_offer_ui(query, success_text, reply_markup=None, parse_mode="HTML")
+
+
 async def cb_offer_insuf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer("❌ You don't have enough cards to claim this offer yet. Open more packs or trade!", show_alert=True)
 
 
-async def cb_offer_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Step 1 of claim: Show confirmation popup with Confirm and Cancel buttons."""
+async def cb_offer_noop(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        await update.callback_query.answer()
+    except Exception:
+        pass
+
+
+async def cb_offer_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Open the interactive manual card picker for the active /offer."""
     query = update.callback_query
+    if not _is_private_callback(query):
+        await safe_answer_unauthorized(query, "📬 Please use /offer in bot DM!", cooldown=2.0)
+        return
     parts = query.data.split("|")
-    owner_id = parts[1]
+    owner_id = parts[1] if len(parts) > 1 else ""
     user_id = query.from_user.id
     if str(user_id) != owner_id:
         await safe_answer_unauthorized(query, "⛔ Not your menu.")
         return
-
-    from database import get_active_offer
-    import time
-    offer = await get_active_offer()
-    if not offer or time.time() >= offer.get("expires_at", 0):
-        await query.answer("❌ This offer has expired.", show_alert=True)
+    if not _check_card_cooldown(user_id, "op_open", 0.8):
+        try:
+            await query.answer("⏳ Please wait a moment...", show_alert=False)
+        except Exception:
+            pass
         return
 
-    req_rarity = offer.get("submit_rarity", "legend").title()
-    req_count = offer.get("submit_count", 20)
-    name = offer.get("player_name", "")
-    edition = offer.get("edition", "")
+    from database import get_active_offer, get_user_cards, validate_fav_card
+    offer = await get_active_offer()
+    now = time.time()
+    if not offer or now >= offer.get("expires_at", 0):
+        await query.answer("❌ This offer has expired.", show_alert=True)
+        return
+    if user_id in offer.get("claimed_users", []):
+        await query.answer("✅ You have already claimed this offer!", show_alert=True)
+        return
 
-    confirm_text = (
-        f"⚠️ *Confirm Card Exchange*\n\n"
-        f"Are you sure you want to sacrifice *{req_count} {req_rarity}* cards to claim ✨ *{esc(name)} ({esc(edition)})*?\n\n"
-        f"🛡️ *Safeguards:*\n"
-        f"• Your favorite card is strictly protected.\n"
-        f"• Duplicate copies are consumed first before unique singles.\n\n"
-        f"This action is permanent and cannot be undone."
+    req_rarity = offer.get("submit_rarity", "legend").lower()
+    req_count = int(offer.get("submit_count", 20))
+
+    all_cards, fav = await asyncio.gather(
+        get_user_cards(user_id, include_images=False, use_cache=False),
+        validate_fav_card(user_id),
     )
+    slots, fav_protected = _build_eligible_offer_slots(all_cards, fav, req_rarity)
+    if len(slots) < req_count:
+        await query.answer(f"❌ You need {req_count} {req_rarity.title()} cards (have {len(slots)} eligible).", show_alert=True)
+        return
 
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Confirm Exchange", callback_data=f"offer_confirm|{user_id}")],
-        [InlineKeyboardButton("❌ Cancel", callback_data=f"offer_cancel|{user_id}")]
-    ])
+    _prune_offer_sessions(now)
+    session = {
+        "session_id": uuid.uuid4().hex[:6],
+        "edition_id": offer["edition_id"],
+        "player_name": offer.get("player_name", ""),
+        "edition": offer.get("edition", ""),
+        "ovr": offer.get("ovr", 90),
+        "format": offer.get("format", "odi"),
+        "req_rarity": req_rarity,
+        "req_count": req_count,
+        "created_at": now,
+        "expires_at": offer.get("expires_at", 0),
+        "page": 0,
+        "slots": slots,
+        "selected": set(),
+        "fav_protected": fav_protected,
+    }
+    _PENDING_OFFER_PICKS[user_id] = session
+    await query.answer()
+    text, kb = _render_offer_picker(user_id, session)
+    await _edit_offer_ui(query, text, reply_markup=kb, parse_mode="HTML")
 
-    if query.message and query.message.photo:
-        await query.edit_message_caption(caption=confirm_text, reply_markup=kb, parse_mode="Markdown")
+
+async def cb_offer_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Legacy entry point — routes existing pre-update /offer buttons into the safe picker."""
+    await cb_offer_pick(update, context)
+
+
+async def cb_offer_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Toggle a single copy slot on/off inside the RAM picker session (0 DB reads)."""
+    query = update.callback_query
+    user_id, sid, session, err = _get_valid_offer_session(query, 4)
+    if err != "ok":
+        await _handle_offer_session_error(query, err)
+        return
+    if not _check_card_cooldown(user_id, "op_ui", 0.35):
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        return
+    try:
+        idx = int(query.data.split("|")[3])
+    except ValueError:
+        await query.answer("Invalid selection.", show_alert=False)
+        return
+    if idx < 0 or idx >= len(session["slots"]):
+        await query.answer("Invalid card slot.", show_alert=False)
+        return
+
+    selected = session["selected"]
+    req_count = session["req_count"]
+    if idx in selected:
+        selected.remove(idx)
     else:
-        await query.edit_message_text(text=confirm_text, reply_markup=kb, parse_mode="Markdown")
+        if len(selected) >= req_count:
+            await query.answer(f"Already selected {req_count}/{req_count}! Unselect one or tap Review.", show_alert=True)
+            return
+        selected.add(idx)
+
+    session["created_at"] = time.time()  # slide TTL while actively picking
+    await query.answer()
+    text, kb = _render_offer_picker(user_id, session)
+    await _edit_offer_ui(query, text, reply_markup=kb, parse_mode="HTML")
+
+
+async def cb_offer_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Navigate picker pages (0 DB reads)."""
+    query = update.callback_query
+    user_id, sid, session, err = _get_valid_offer_session(query, 4)
+    if err != "ok":
+        await _handle_offer_session_error(query, err)
+        return
+    if not _check_card_cooldown(user_id, "op_ui", 0.35):
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        return
+    try:
+        page = int(query.data.split("|")[3])
+    except ValueError:
+        await query.answer()
+        return
+    total_pages = max(1, (len(session["slots"]) + _OFFER_PICK_PAGE_SIZE - 1) // _OFFER_PICK_PAGE_SIZE)
+    session["page"] = max(0, min(page, total_pages - 1))
+    session["created_at"] = time.time()
+    await query.answer()
+    text, kb = _render_offer_picker(user_id, session)
+    await _edit_offer_ui(query, text, reply_markup=kb, parse_mode="HTML")
+
+
+async def cb_offer_auto(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Auto-fill remaining needed slots (duplicates first, lowest OVR first)."""
+    query = update.callback_query
+    user_id, sid, session, err = _get_valid_offer_session(query, 3)
+    if err != "ok":
+        await _handle_offer_session_error(query, err)
+        return
+    if not _check_card_cooldown(user_id, "op_ui", 0.5):
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        return
+
+    selected = session["selected"]
+    req_count = session["req_count"]
+    slots = session["slots"]
+    # Slots are already sorted: duplicates first, then lowest OVR first
+    for idx in range(len(slots)):
+        if len(selected) >= req_count:
+            break
+        if idx not in selected:
+            selected.add(idx)
+
+    session["created_at"] = time.time()
+    await query.answer(f"Auto-filled to {len(selected)}/{req_count}!", show_alert=False)
+    text, kb = _render_offer_picker(user_id, session)
+    await _edit_offer_ui(query, text, reply_markup=kb, parse_mode="HTML")
+
+
+async def cb_offer_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Clear all selected cards in the picker session."""
+    query = update.callback_query
+    user_id, sid, session, err = _get_valid_offer_session(query, 3)
+    if err != "ok":
+        await _handle_offer_session_error(query, err)
+        return
+    if not _check_card_cooldown(user_id, "op_ui", 0.4):
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        return
+    session["selected"].clear()
+    session["created_at"] = time.time()
+    await query.answer("Selection cleared.", show_alert=False)
+    text, kb = _render_offer_picker(user_id, session)
+    await _edit_offer_ui(query, text, reply_markup=kb, parse_mode="HTML")
+
+
+async def cb_offer_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show exact preview of chosen cards before final permanent confirmation."""
+    query = update.callback_query
+    user_id, sid, session, err = _get_valid_offer_session(query, 3)
+    if err != "ok":
+        await _handle_offer_session_error(query, err)
+        return
+    if not _check_card_cooldown(user_id, "op_ui", 0.5):
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        return
+
+    selected = session["selected"]
+    req_count = session["req_count"]
+    if len(selected) != req_count:
+        await query.answer(f"Please select exactly {req_count} cards (currently {len(selected)}).", show_alert=True)
+        return
+
+    # Aggregate selected copies cleanly for display
+    grouped: dict[tuple[str, str], dict] = {}
+    for idx in sorted(selected):
+        s = session["slots"][idx]
+        key = (s["player_id"], s["format"])
+        if key not in grouped:
+            grouped[key] = {"name": s["name"], "format": s["format"], "ovr": s["ovr"], "count": 0}
+        grouped[key]["count"] += 1
+
+    lines = []
+    for item in sorted(grouped.values(), key=lambda x: (x["ovr"], x["name"].lower())):
+        fmt = FORMAT_LABEL.get(item["format"], item["format"].upper())
+        nm = html.escape(item["name"])
+        lines.append(f"• {nm} ({fmt}) {item['ovr']} <b>×{item['count']}</b>")
+    if len(lines) > 40:
+        extra = len(lines) - 40
+        lines = lines[:40] + [f"• …and {extra} more card(s)"]
+
+    ed_name = html.escape(str(session.get("player_name", "")))
+    ed_label = html.escape(str(session.get("edition", "")))
+    rarity_title = html.escape(str(session.get("req_rarity", "legend")).title())
+
+    review_text = (
+        f"⚠️ <b>Confirm Card Exchange</b>\n\n"
+        f"You are about to sacrifice these <b>{req_count} {rarity_title}</b> cards for:\n"
+        f"✨ <b>{ed_name} ({ed_label})</b> (OVR {session.get('ovr', 90)})\n\n"
+        + "\n".join(lines)
+        + "\n\n<i>This action is permanent and cannot be undone.</i>"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Confirm Exchange", callback_data=f"op_g|{user_id}|{sid}")],
+        [InlineKeyboardButton("⬅️ Back to Picker", callback_data=f"op_p|{user_id}|{sid}|{session.get('page', 0)}")],
+        [InlineKeyboardButton("❌ Cancel", callback_data=f"op_x|{user_id}|{sid}")],
+    ])
+    session["created_at"] = time.time()
+    await query.answer()
+    await _edit_offer_ui(query, review_text, reply_markup=kb, parse_mode="HTML")
+
+
+async def cb_offer_go(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Execute the manually selected /offer exchange with full locking & rollback safety."""
+    query = update.callback_query
+    user_id, sid, session, err = _get_valid_offer_session(query, 3)
+    if err != "ok":
+        await _handle_offer_session_error(query, err)
+        return
+
+    from database import try_acquire_action_cooldown
+    if not await try_acquire_action_cooldown(user_id, "offer_claim", cooldown_seconds=5):
+        await query.answer("⏳ Processing, please wait...", show_alert=False)
+        return
+
+    lock = _get_lock(user_id)
+    if lock.locked():
+        await query.answer("⏳ Processing your request...", show_alert=False)
+        return
+
+    async with lock:
+        # Re-validate and atomically pop session inside lock so double-taps cannot execute twice
+        cur_session = _PENDING_OFFER_PICKS.get(user_id)
+        if (
+            not cur_session
+            or cur_session.get("session_id") != sid
+            or (time.time() - cur_session.get("created_at", 0)) > _OFFER_PICK_TTL
+        ):
+            await query.answer("⌛ Selection already processed or expired.", show_alert=True)
+            return
+
+        selected = set(cur_session["selected"])
+        req_count = cur_session["req_count"]
+        if len(selected) != req_count:
+            await query.answer(f"Please select exactly {req_count} cards.", show_alert=True)
+            return
+
+        _PENDING_OFFER_PICKS.pop(user_id, None)
+        await query.answer()
+
+        # Aggregate exact (player_id, format) -> count
+        agg: dict[tuple[str, str], int] = {}
+        for idx in selected:
+            s = cur_session["slots"][idx]
+            key = (s["player_id"], s["format"])
+            agg[key] = agg.get(key, 0) + 1
+        to_consume = [{"player_id": k[0], "format": k[1], "count": v} for k, v in agg.items()]
+
+        await _execute_offer_exchange(
+            query,
+            user_id=user_id,
+            expected_edition_id=cur_session.get("edition_id"),
+            to_consume=to_consume,
+            req_count_expected=req_count,
+        )
+
+
+async def cb_offer_pick_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Cancel and discard active /offer picker session."""
+    query = update.callback_query
+    if not _is_private_callback(query):
+        await safe_answer_unauthorized(query, "📬 Please use /offer in bot DM!", cooldown=2.0)
+        return
+    parts = query.data.split("|")
+    owner_id = parts[1] if len(parts) > 1 else ""
+    sid = parts[2] if len(parts) > 2 else ""
+    user_id = query.from_user.id
+    if str(user_id) != owner_id:
+        await safe_answer_unauthorized(query, "⛔ Not your menu.")
+        return
+    cur = _PENDING_OFFER_PICKS.get(user_id)
+    if cur and cur.get("session_id") == sid:
+        _PENDING_OFFER_PICKS.pop(user_id, None)
+    await query.answer("Exchange cancelled.")
+    await _edit_offer_ui(query, "❌ Exchange cancelled. Your cards were not modified.", reply_markup=None, parse_mode="HTML")
 
 
 async def cb_offer_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Cancel offer exchange confirmation."""
+    """Cancel legacy offer exchange confirmation."""
     query = update.callback_query
     parts = query.data.split("|")
     owner_id = parts[1]
     if str(query.from_user.id) != owner_id:
         await safe_answer_unauthorized(query, "⛔ Not your menu.")
         return
+    _PENDING_OFFER_PICKS.pop(query.from_user.id, None)
     await query.answer("Exchange cancelled.")
-    if query.message and query.message.photo:
-        await query.edit_message_caption(caption="❌ Exchange cancelled. Your cards were not modified.")
-    else:
-        await query.edit_message_text("❌ Exchange cancelled. Your cards were not modified.")
+    await _edit_offer_ui(query, "❌ Exchange cancelled. Your cards were not modified.", reply_markup=None, parse_mode="HTML")
 
 
 async def cb_offer_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Step 2 of claim: Atomic execution with anti-spam lock."""
+    """Legacy confirm handler — kept safe for any pre-update confirmation messages."""
     query = update.callback_query
+    if not _is_private_callback(query):
+        await safe_answer_unauthorized(query, "📬 Please use /offer in bot DM!", cooldown=2.0)
+        return
     parts = query.data.split("|")
     owner_id = parts[1]
     user_id = query.from_user.id
@@ -2534,9 +3239,7 @@ async def cb_offer_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_answer_unauthorized(query, "⛔ Not your menu.")
         return
 
-    # Anti-spam cooldown check
-    from database import try_acquire_action_cooldown, get_active_offer, get_user_cards, validate_fav_card, remove_card_from_user, add_edition_card_to_user, get_db
-    import time
+    from database import try_acquire_action_cooldown
     if not await try_acquire_action_cooldown(user_id, "offer_claim", cooldown_seconds=5):
         await query.answer("⏳ Processing, please wait...", show_alert=False)
         return
@@ -2548,132 +3251,14 @@ async def cb_offer_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async with lock:
         await query.answer()
-        offer = await get_active_offer()
-        if not offer or time.time() >= offer.get("expires_at", 0):
-            await query.edit_message_text("❌ This offer has expired.")
-            return
-
-        claimed_users = offer.get("claimed_users", [])
-        if user_id in claimed_users:
-            await query.edit_message_text("✅ You have already claimed this Special Edition card!")
-            return
-
-        req_rarity = offer.get("submit_rarity", "legend").lower()
-        req_count = offer.get("submit_count", 20)
-
-        all_cards, fav = await asyncio.gather(
-            get_user_cards(user_id, include_images=False, use_cache=False),
-            validate_fav_card(user_id),
+        _PENDING_OFFER_PICKS.pop(user_id, None)
+        await _execute_offer_exchange(
+            query,
+            user_id=user_id,
+            expected_edition_id=None,
+            to_consume=None,
+            req_count_expected=None,
         )
-
-        # Select cards to sacrifice (duplicates first, protecting fav)
-        eligible = []
-        for c in all_cards:
-            if c.get("rarity") != req_rarity or c.get("edition_id"):
-                continue
-            qty = c.get("quantity", 1)
-            if fav and c.get("player_id") == fav.get("player_id") and c.get("format") == fav.get("format"):
-                qty -= 1
-            if qty > 0:
-                eligible.append({
-                    "player_id": c["player_id"],
-                    "format": c["format"],
-                    "name": c.get("name", ""),
-                    "available": qty,
-                })
-
-        total_avail = sum(e["available"] for e in eligible)
-        if total_avail < req_count:
-            if query.message and query.message.photo:
-                await query.edit_message_caption(caption=f"❌ You no longer have {req_count} {req_rarity.title()} cards available.")
-            else:
-                await query.edit_message_text(f"❌ You no longer have {req_count} {req_rarity.title()} cards available.")
-            return
-
-        # Phase 1: Deduct duplicates down to 1
-        to_consume = []
-        remaining = req_count
-        eligible.sort(key=lambda x: x["available"], reverse=True)
-
-        for e in eligible:
-            if remaining <= 0:
-                break
-            if e["available"] > 1:
-                dupes = e["available"] - 1
-                take = min(dupes, remaining)
-                to_consume.append({"player_id": e["player_id"], "format": e["format"], "count": take})
-                e["available"] -= take
-                remaining -= take
-
-        # Phase 2: Deduct singles if needed
-        if remaining > 0:
-            for e in eligible:
-                if remaining <= 0:
-                    break
-                if e["available"] > 0:
-                    take = min(e["available"], remaining)
-                    found = next((tc for tc in to_consume if tc["player_id"] == e["player_id"] and tc["format"] == e["format"]), None)
-                    if found:
-                        found["count"] += take
-                    else:
-                        to_consume.append({"player_id": e["player_id"], "format": e["format"], "count": take})
-                    e["available"] -= take
-                    remaining -= take
-
-        # Execute deductions
-        for tc in to_consume:
-            await remove_card_from_user(user_id, tc["player_id"], tc["format"], quantity=tc["count"])
-
-        # Grant Special Edition card with atomic rollback safety
-        edition_id = offer["edition_id"]
-        try:
-            success, grant_msg = await add_edition_card_to_user(user_id, edition_id)
-            if not success:
-                # Rollback deducted cards
-                for tc in to_consume:
-                    await add_card_to_user(user_id, tc["player_id"], tc["format"], quantity=tc["count"])
-                err_msg = f"❌ Failed to claim card: {grant_msg}\n\nYour sacrificed cards have been restored to your inventory."
-                if query.message and query.message.photo:
-                    await query.edit_message_caption(caption=err_msg)
-                else:
-                    await query.edit_message_text(text=err_msg)
-                return
-        except Exception as _grant_err:
-            logger.error(f"Failed to grant edition card to user {user_id}: {_grant_err}", exc_info=True)
-            for tc in to_consume:
-                try:
-                    await add_card_to_user(user_id, tc["player_id"], tc["format"], quantity=tc["count"])
-                except Exception:
-                    pass
-            err_msg = "❌ An unexpected error occurred while claiming. Your sacrificed cards have been restored to your inventory."
-            if query.message and query.message.photo:
-                await query.edit_message_caption(caption=err_msg)
-            else:
-                await query.edit_message_text(text=err_msg)
-            return
-
-        # Mark user in claimed_users
-        db = get_db()
-        await db.system_config.update_one(
-            {"key": "active_offer"},
-            {"$addToSet": {"claimed_users": user_id}}
-        )
-
-        name = offer.get("player_name", "")
-        edition = offer.get("edition", "")
-        success_text = (
-            f"🎉 *CONGRATULATIONS!* 🎉\n\n"
-            f"You successfully sacrificed *{req_count} {req_rarity.title()}* cards and claimed:\n"
-            f"✨ *{esc(name)} ({esc(edition)})*!\n\n"
-            f"⭐ Rarity: ✨ *Mythical*\n"
-            f"🏆 OVR: *{offer.get('ovr', 90)}*\n\n"
-            f"Check out your new mythical card in `/mycards` or `/viewcard {name}`!"
-        )
-
-        if query.message and query.message.photo:
-            await query.edit_message_caption(caption=success_text, parse_mode="Markdown")
-        else:
-            await query.edit_message_text(text=success_text, parse_mode="Markdown")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
