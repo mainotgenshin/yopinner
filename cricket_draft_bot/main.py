@@ -1141,7 +1141,9 @@ if __name__ == '__main__':
     # Commands
     from handlers.cards import (
         handle_offer, handle_share, cb_offer_claim, cb_offer_confirm, cb_offer_cancel,
-        cb_offer_insuf, cb_ref_refresh
+        cb_offer_insuf, cb_offer_pick, cb_offer_toggle, cb_offer_page, cb_offer_auto,
+        cb_offer_clear, cb_offer_review, cb_offer_go, cb_offer_pick_cancel, cb_offer_noop,
+        cb_ref_refresh
     )
     from handlers.admin import (
         handle_create_edition, handle_drop_edition, handle_editionlist,
@@ -1224,10 +1226,19 @@ if __name__ == '__main__':
     application.add_handler(CallbackQueryHandler(cb_quest_claim,  pattern=r"^quest_claim\|"))
     application.add_handler(CallbackQueryHandler(cb_msell_ok,     pattern=r"^msell_ok\|"))
     application.add_handler(CallbackQueryHandler(cb_msell_cancel, pattern=r"^msell_cancel\|"))
-    application.add_handler(CallbackQueryHandler(cb_offer_claim,   pattern=r"^offer_claim\|"))
-    application.add_handler(CallbackQueryHandler(cb_offer_confirm, pattern=r"^offer_confirm\|"))
-    application.add_handler(CallbackQueryHandler(cb_offer_cancel,  pattern=r"^offer_cancel\|"))
-    application.add_handler(CallbackQueryHandler(cb_offer_insuf,   pattern=r"^offer_insuf$"))
+    application.add_handler(CallbackQueryHandler(cb_offer_pick,        pattern=r"^offer_pick\|"))
+    application.add_handler(CallbackQueryHandler(cb_offer_toggle,      pattern=r"^op_t\|"))
+    application.add_handler(CallbackQueryHandler(cb_offer_page,        pattern=r"^op_p\|"))
+    application.add_handler(CallbackQueryHandler(cb_offer_auto,        pattern=r"^op_a\|"))
+    application.add_handler(CallbackQueryHandler(cb_offer_clear,       pattern=r"^op_c\|"))
+    application.add_handler(CallbackQueryHandler(cb_offer_review,      pattern=r"^op_r\|"))
+    application.add_handler(CallbackQueryHandler(cb_offer_go,          pattern=r"^op_g\|"))
+    application.add_handler(CallbackQueryHandler(cb_offer_pick_cancel, pattern=r"^op_x\|"))
+    application.add_handler(CallbackQueryHandler(cb_offer_noop,        pattern=r"^op_n$"))
+    application.add_handler(CallbackQueryHandler(cb_offer_claim,       pattern=r"^offer_claim\|"))
+    application.add_handler(CallbackQueryHandler(cb_offer_confirm,     pattern=r"^offer_confirm\|"))
+    application.add_handler(CallbackQueryHandler(cb_offer_cancel,      pattern=r"^offer_cancel\|"))
+    application.add_handler(CallbackQueryHandler(cb_offer_insuf,       pattern=r"^offer_insuf$"))
     application.add_handler(CallbackQueryHandler(cb_ref_refresh,   pattern=r"^ref_refresh\|"))
 
     # Mini-Cricket Commands & Callbacks
