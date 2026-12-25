@@ -148,18 +148,26 @@ async def _build_profile_data(user_id: int, name: str) -> dict:
 
     # Show favorite card image if available (only image preview/photo, no duplicate text)
     try:
-        from database import get_fav_card, get_player, _get_card_image, _get_card_image_url
+        from database import get_fav_card, get_player, get_edition_card, _get_card_image, _get_card_image_url
         fav = await get_fav_card(user_id)
         if fav:
-            player_doc = await get_player(fav["player_id"])
-            if player_doc:
-                fmt = fav["format"]
-                image_url = _get_card_image_url(player_doc, fmt)
-                image_fid = _get_card_image(player_doc, fmt)
+            ed_id = fav.get("edition_id")
+            if ed_id:
+                ed_doc = await get_edition_card(ed_id)
+                ed_url = (ed_doc or {}).get("image_url") or ""
+                if ed_url and str(ed_url).startswith("http"):
+                    image_url = ed_url
+                    image_fid = None
+            if not image_url and not image_fid:
+                player_doc = await get_player(fav["player_id"])
+                if player_doc:
+                    fmt = fav["format"]
+                    image_url = _get_card_image_url(player_doc, fmt)
+                    image_fid = _get_card_image(player_doc, fmt)
 
-                if image_url:
-                    href_text = f'<a href="{image_url}">&#8205;</a>' + body_html
-                full_caption = body_html
+            if image_url:
+                href_text = f'<a href="{image_url}">&#8205;</a>' + body_html
+            full_caption = body_html
     except Exception:
         pass
 
